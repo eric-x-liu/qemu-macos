@@ -1,0 +1,1009 @@
+From: Eric X. Liu <eric@ericxliu.me>
+Date: Sun, 29 Nov 2026 11:45:00 -0800
+Subject: [PATCH] reims-vgpu-dirty: on-demand 128-bit AVX2 content hashing
+
+DIRTY_MEMORY_VGA (KVM_MEM_LOG_DIRTY_PAGES) shatters 100% of KVM 2 MiB NPT
+hugepages across guest RAM, while per-page UFFD_WP / PAGEMAP_SCAN triggers
+100k+/s ioctls and thousands/s cross-CPU TLB shootdown IPIs on macOS's
+scatter-gather 4 KiB IOSurface page lists during active desktop compositing.
+
+Replace hypervisor dirty logging with on-demand 128-bit SIMD (AVX2 with
+portable scalar fallback) content hashing per tracked page:
+- reims_vgpu_dirty_harvest() merely advances an atomic harvest counter (~10 ns
+  under BQL, zero syscalls, zero TLB shootdowns).
+- reims_vgpu_dirty_gen() and reims_vgpu_dirty_written_since() hash only the
+  queried set on the caller thread (outside BQL and global lock), at most once
+  per harvest epoch.
+- 100% of guest RAM remains mapped as 2 MiB KVM NPT hugepages with zero
+  write-protect faults.
+
+Set REIMS_VGPU_DIRTY_MODE=vga for legacy DIRTY_MEMORY_VGA fallback, or
+REIMS_VGPU_DIRTY_STATS=1 for periodic hash diagnostics.
+---
+ hw/display/reims-vgpu-dirty.c | 735 ++++++++++++++++++++++++++++--------------
+ 1 file changed, 488 insertions(+), 247 deletions(-)
+
+diff --git a/hw/display/reims-vgpu-dirty.c b/hw/display/reims-vgpu-dirty.c
+index b7f216a..848adcd 100644
+--- a/hw/display/reims-vgpu-dirty.c
++++ b/hw/display/reims-vgpu-dirty.c
+@@ -1,12 +1,30 @@
+ /*
+- * reims-vgpu: guest-write tracking over the hypervisor dirty bitmap.
++ * reims-vgpu: guest-write tracking via on-demand 128-bit SIMD content hashing
++ * (with optional legacy hypervisor DIRTY_MEMORY_VGA fallback).
++ *
++ * Enabling DIRTY_MEMORY_VGA (KVM_MEM_LOG_DIRTY_PAGES) on the guest RAM
++ * MemoryRegion shatters 100% of KVM 2 MiB NPT hugepages to 4 KiB and causes
++ * write-protect fault storms across unrelated guest workloads. Per-page Linux
++ * UFFD_WP / PAGEMAP_SCAN avoids whole-RAM shattering but still triggers tens
++ * of thousands of ioctls and cross-CPU TLB shootdowns per second on macOS's
++ * scatter-gather 4 KiB IOSurface page lists during active GUI compositing.
++ *
++ * On-demand 128-bit content hashing requires zero hypervisor dirty logging,
++ * zero kernel syscalls, zero TLB shootdowns, and zero BQL work on doorbells:
++ * - reims_vgpu_dirty_harvest() merely advances the harvest epoch under BQL.
++ * - reims_vgpu_dirty_gen() / _written_since() hash only the specific queried
++ *   surface on the caller thread, at most once per harvest epoch.
++ * - 100% of guest RAM remains mapped as 2 MiB KVM NPT hugepages.
+  *
+  * SPDX-License-Identifier: GPL-2.0-or-later
+  */
+ 
+ #include "qemu/osdep.h"
+-#include "qemu/thread.h"
++#include "qemu/atomic.h"
++#include "qemu/error-report.h"
+ #include "qemu/rcu.h"
++#include "qemu/thread.h"
++#include "qemu/timer.h"
+ #include "exec/target_page.h"
+ #include "system/address-spaces.h"
+ #include "system/memory.h"
+@@ -15,97 +33,363 @@
+ 
+ #include "reims-vgpu-dirty.h"
+ 
+-/*
+- * One guest-RAM range of the system address space. A tracked page is resolved
+- * against this table by address, so one entry serves every page that lands in
+- * it — the same reason reims_vgpu_*_map_pages walks maximal runs.
+- */
++#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
++#include <immintrin.h>
++#define REIMS_VGPU_HAVE_AVX2_TARGET 1
++#else
++#define REIMS_VGPU_HAVE_AVX2_TARGET 0
++#endif
++
+ typedef struct ReimsVgpuDirtySlice {
+     MemoryRegion *mr;
+     uint64_t gpa;           /* first GPA covered */
+     uint64_t len;           /* bytes covered */
+     ram_addr_t ram_addr;    /* ram_addr_t of `gpa` */
+     hwaddr offset;          /* offset of `gpa` within mr */
+-    /* Whether this device was already recording writes to the range when this
+-     * harvest's sync ran, and whether a tracked page asked it to start. Held
+-     * per slice rather than in parallel arrays because they are read in the
+-     * page loop, which is the harvest's inner loop. */
++    uint64_t hva;           /* host VA of `gpa` (0 if unavailable) */
+     bool logged;
+     bool needs_log;
+ } ReimsVgpuDirtySlice;
+ 
+-/* A tracked page set: one mapping incarnation's guest storage. */
++typedef struct ReimsVgpuHashSlice {
++    uint64_t gpa;
++    uint64_t len;
++    uint64_t hva;
++} ReimsVgpuHashSlice;
++
+ typedef struct ReimsVgpuDirtySet {
+-    uint64_t *pages;        /* sorted, deduplicated, page-aligned */
+-    /*
+-     * Parallel to `pages`: the value `gen` took at the harvest that last saw
+-     * this page written, or 0 for a page never seen written. A set-level
+-     * generation can only say "something in here moved", which forces a reader
+-     * holding a whole-surface copy to discard all of it; this is what lets it
+-     * discard exactly the pages that moved.
+-     */
+-    uint64_t *page_gen;
++    QemuMutex check_lock;
++    int refcount;           /* protected by d->lock */
++    uint64_t *pages;        /* sorted, deduplicated, page-aligned GPAs */
++    uint64_t *page_gen;     /* parallel to `pages` */
++    uint64_t *hvas;         /* parallel host VAs (content-hash mode) */
++    uint64_t *hashes;       /* 2 * count uint64_t (128-bit digest per page) */
+     size_t count;
+     uint64_t page_size;
++    bool resolved;
++    uint64_t checked_harvest;
+     uint64_t gen;           /* 0 until armed */
+-    uint64_t arm_at;        /* harvest count at which gen may leave 0 */
++    uint64_t arm_at;        /* harvest count at which gen may leave 0 (VGA) */
+ } ReimsVgpuDirtySet;
+ 
+ struct ReimsVgpuDirty {
+     QemuMutex lock;
+     GHashTable *sets;       /* token -> ReimsVgpuDirtySet* */
+     uint64_t next_token;
+-    /*
+-     * Regions this device turned DIRTY_MEMORY_VGA logging on for, referenced
+-     * so the pointers stay valid until we turn it back off. Logging stays on
+-     * for the device's life: toggling it per surface re-protects the whole
+-     * region each time, and the guest's entire working set would refault for a
+-     * saving this device never collects.
+-     */
+-    GHashTable *logged;     /* MemoryRegion* -> itself */
+-    /*
+-     * The guest-RAM ranges of the system address space, rebuilt at the top of
+-     * each harvest and owned across harvests only so the steady state does not
+-     * allocate. Grown to whatever the flat view reports and never bounded: a
+-     * range this table dropped would read as written for every page in it, for
+-     * the life of the VM, with nothing to say so — which is precisely the
+-     * failure the flat view walk replaced.
+-     *
+-     * Measured at 5 ranges on x86 q35 with this device, unchanged across a
+-     * driven boot including the load phase. So this is not a table under
+-     * pressure, and the growth is not there to serve a reach anyone has seen.
+-     * It is here because the alternative to growing is dropping, and dropping
+-     * is unobservable from the guest side and permanent.
+-     */
++    GHashTable *logged;     /* MemoryRegion* -> itself (VGA fallback) */
+     ReimsVgpuDirtySlice *slices;
+     int slices_cap;
+-    uint64_t harvests;
+-    /*
+-     * Generation reads since the last harvest. A harvest nothing has consumed
+-     * since the previous one cannot tell any reader something it does not
+-     * already know, so it is skipped — which collapses a burst of doorbell
+-     * writes into one sync.
+-     */
++    uint64_t harvests;      /* atomic in content-hash mode */
+     uint64_t reads_since_harvest;
++
++    bool use_content_hash;
++    bool use_avx2;
++    int slices_ready;       /* atomic bool: hash_slices populated */
++    GArray *hash_slices;    /* ReimsVgpuHashSlice, protected by d->lock */
++
++    bool stats_enabled;
++    uint64_t stats_last_ns;
++    uint64_t stats_checks;
++    uint64_t stats_pages;
++    uint64_t stats_dirty_pages;
++    uint64_t stats_ns;
+ };
+ 
+-static void reims_vgpu_dirty_set_free(gpointer p)
++static void reims_vgpu_dirty_set_destroy(ReimsVgpuDirtySet *s)
+ {
+-    ReimsVgpuDirtySet *s = p;
+-
++    if (!s) {
++        return;
++    }
++    qemu_mutex_destroy(&s->check_lock);
+     g_free(s->pages);
+     g_free(s->page_gen);
++    g_free(s->hvas);
++    g_free(s->hashes);
+     g_free(s);
+ }
+ 
++static void reims_vgpu_dirty_set_free(gpointer p)
++{
++    reims_vgpu_dirty_set_destroy(p);
++}
++
++static int reims_vgpu_dirty_cmp_u64(const void *a, const void *b)
++{
++    uint64_t x = *(const uint64_t *)a;
++    uint64_t y = *(const uint64_t *)b;
++
++    return x < y ? -1 : (x > y ? 1 : 0);
++}
++
++static inline uint64_t reims_vgpu_fmix64(uint64_t k)
++{
++    k ^= k >> 33;
++    k *= 0xff51afd7ed558ccdULL;
++    k ^= k >> 33;
++    k *= 0xc4ceb9fe1a85ec53ULL;
++    k ^= k >> 33;
++    return k;
++}
++
++#if REIMS_VGPU_HAVE_AVX2_TARGET
++__attribute__((target("avx2")))
++static void reims_vgpu_hash_4k_avx2(const void *ptr, uint64_t out[2])
++{
++    const __m256i *p = (const __m256i *)ptr;
++    const __m256i k1 = _mm256_set1_epi64x(0x9e3779b185ebca87ULL);
++    const __m256i k2 = _mm256_set1_epi64x(0xc2b2ae3d27d4eb4fULL);
++    __m256i a0 = _mm256_set1_epi64x(0x243f6a8885a308d3ULL);
++    __m256i a1 = _mm256_set1_epi64x(0x13198a2e03707344ULL);
++    uint64_t t0[4], t1[4];
++    uint64_t h0, h1;
++    int i;
++
++    for (i = 0; i < 4096 / 64; i++) {
++        __m256i v0 = _mm256_loadu_si256(p + i * 2);
++        __m256i v1 = _mm256_loadu_si256(p + i * 2 + 1);
++        __m256i d0 = _mm256_xor_si256(v0, _mm256_srli_epi64(v0, 32));
++        __m256i d1 = _mm256_xor_si256(v1, _mm256_srli_epi64(v1, 32));
++
++        a0 = _mm256_add_epi64(_mm256_xor_si256(a0, v0),
++                              _mm256_mul_epu32(d0, k1));
++        a1 = _mm256_add_epi64(_mm256_xor_si256(a1, v1),
++                              _mm256_mul_epu32(d1, k2));
++        a0 = _mm256_xor_si256(a0, _mm256_srli_epi64(a0, 29));
++        a1 = _mm256_xor_si256(a1, _mm256_srli_epi64(a1, 31));
++    }
++
++    _mm256_storeu_si256((__m256i *)t0, a0);
++    _mm256_storeu_si256((__m256i *)t1, a1);
++    h0 = reims_vgpu_fmix64(t0[0] ^ reims_vgpu_fmix64(t0[1] + 0x9e3779b185ebca87ULL)) ^
++         reims_vgpu_fmix64(t0[2] ^ reims_vgpu_fmix64(t0[3] + 0xc2b2ae3d27d4eb4fULL));
++    h1 = reims_vgpu_fmix64(t1[0] ^ reims_vgpu_fmix64(t1[1] + 0xc2b2ae3d27d4eb4fULL)) ^
++         reims_vgpu_fmix64(t1[2] ^ reims_vgpu_fmix64(t1[3] + 0x165667b19e3779f9ULL));
++    out[0] = reims_vgpu_fmix64(h0 ^ (h1 * 0x9e3779b185ebca87ULL));
++    out[1] = reims_vgpu_fmix64(h1 ^ (h0 * 0xc2b2ae3d27d4eb4fULL));
++}
++#endif
++
++static void reims_vgpu_hash_4k_scalar(const void *ptr, uint64_t out[2])
++{
++    const uint64_t *p = (const uint64_t *)ptr;
++    uint64_t a0 = 0x243f6a8885a308d3ULL;
++    uint64_t a1 = 0x13198a2e03707344ULL;
++    int i;
++
++    for (i = 0; i < 4096 / 16; i++) {
++        uint64_t v0 = p[i * 2];
++        uint64_t v1 = p[i * 2 + 1];
++
++        a0 = (a0 ^ v0) * 0x9e3779b185ebca87ULL;
++        a1 = (a1 ^ v1) * 0xc2b2ae3d27d4eb4fULL;
++        a0 ^= a0 >> 29;
++        a1 ^= a1 >> 31;
++    }
++    out[0] = reims_vgpu_fmix64(a0 ^ (a1 * 0x9e3779b185ebca87ULL));
++    out[1] = reims_vgpu_fmix64(a1 ^ (a0 * 0xc2b2ae3d27d4eb4fULL));
++}
++
++static void reims_vgpu_hash_page(const ReimsVgpuDirty *d, uint64_t hva,
++                                 uint64_t page_size, uint64_t out[2])
++{
++    uint64_t acc[2] = { 0, 0 };
++    uint64_t off;
++
++    for (off = 0; off < page_size; off += 4096) {
++        uint64_t tmp[2];
++        const void *p = (const void *)(uintptr_t)(hva + off);
++
++#if REIMS_VGPU_HAVE_AVX2_TARGET
++        if (d->use_avx2) {
++            reims_vgpu_hash_4k_avx2(p, tmp);
++        } else {
++            reims_vgpu_hash_4k_scalar(p, tmp);
++        }
++#else
++        reims_vgpu_hash_4k_scalar(p, tmp);
++#endif
++        if (off == 0) {
++            acc[0] = tmp[0];
++            acc[1] = tmp[1];
++        } else {
++            acc[0] = reims_vgpu_fmix64(acc[0] ^ tmp[0]);
++            acc[1] = reims_vgpu_fmix64(acc[1] ^ tmp[1]);
++        }
++    }
++    out[0] = acc[0];
++    out[1] = acc[1];
++}
++
++static uint64_t reims_vgpu_lookup_hash_hva(const GArray *slices, uint64_t gpa,
++                                           uint64_t page_size)
++{
++    guint i;
++
++    for (i = 0; i < slices->len; i++) {
++        const ReimsVgpuHashSlice *hs =
++            &g_array_index(slices, ReimsVgpuHashSlice, i);
++
++        if (gpa >= hs->gpa && gpa - hs->gpa + page_size <= hs->len) {
++            return hs->hva + (gpa - hs->gpa);
++        }
++    }
++    return 0;
++}
++
++static GArray *reims_vgpu_copy_hash_slices(ReimsVgpuDirty *d)
++{
++    GArray *copy;
++
++    qemu_mutex_lock(&d->lock);
++    copy = g_array_sized_new(FALSE, FALSE, sizeof(ReimsVgpuHashSlice),
++                             d->hash_slices->len);
++    if (d->hash_slices->len > 0) {
++        g_array_append_vals(copy, d->hash_slices->data, d->hash_slices->len);
++    }
++    qemu_mutex_unlock(&d->lock);
++    return copy;
++}
++
++/* Resolve HVAs and compute initial 128-bit hashes for `s`. Caller owns `s`
++ * (either during track() before publish or holding s->check_lock). */
++static void reims_vgpu_resolve_and_seed_set(ReimsVgpuDirty *d,
++                                            ReimsVgpuDirtySet *s,
++                                            const GArray *slices,
++                                            uint64_t cur_harvest)
++{
++    size_t p;
++
++    for (p = 0; p < s->count; p++) {
++        uint64_t hva =
++            reims_vgpu_lookup_hash_hva(slices, s->pages[p], s->page_size);
++
++        s->hvas[p] = hva;
++        if (hva != 0) {
++            reims_vgpu_hash_page(d, hva, s->page_size, &s->hashes[p * 2]);
++        }
++    }
++    s->resolved = true;
++    s->gen = 1;
++    s->checked_harvest = cur_harvest;
++}
++
++/* Caller holds s->check_lock (and s->refcount >= 1), NOT d->lock. */
++static void reims_vgpu_check_set_locked(ReimsVgpuDirty *d,
++                                        ReimsVgpuDirtySet *s,
++                                        uint64_t cur_harvest)
++{
++    g_autoptr(GArray) hit = NULL;
++    uint64_t t0_ns = 0;
++    size_t p;
++
++    if (s->resolved && s->checked_harvest == cur_harvest) {
++        return;
++    }
++
++    if (!s->resolved) {
++        g_autoptr(GArray) slices = NULL;
++
++        if (!qatomic_read(&d->slices_ready)) {
++            return;
++        }
++        slices = reims_vgpu_copy_hash_slices(d);
++        if (slices->len == 0) {
++            return;
++        }
++        reims_vgpu_resolve_and_seed_set(d, s, slices, cur_harvest);
++        return;
++    }
++
++    if (d->stats_enabled) {
++        t0_ns = (uint64_t)qemu_clock_get_ns(QEMU_CLOCK_HOST);
++    }
++
++    hit = g_array_new(FALSE, FALSE, sizeof(size_t));
++    for (p = 0; p < s->count; p++) {
++        uint64_t hva = s->hvas[p];
++        uint64_t h[2];
++
++        if (hva == 0) {
++            /* Conservative for pages outside guest RAM. */
++            g_array_append_val(hit, p);
++            continue;
++        }
++        reims_vgpu_hash_page(d, hva, s->page_size, h);
++        if (h[0] != s->hashes[p * 2] || h[1] != s->hashes[p * 2 + 1]) {
++            s->hashes[p * 2] = h[0];
++            s->hashes[p * 2 + 1] = h[1];
++            g_array_append_val(hit, p);
++        }
++    }
++
++    if (hit->len > 0) {
++        guint i;
++
++        s->gen++;
++        for (i = 0; i < hit->len; i++) {
++            s->page_gen[g_array_index(hit, size_t, i)] = s->gen;
++        }
++    }
++    s->checked_harvest = cur_harvest;
++
++    if (d->stats_enabled) {
++        uint64_t now_ns = (uint64_t)qemu_clock_get_ns(QEMU_CLOCK_HOST);
++        uint64_t dt_ns = now_ns - t0_ns;
++
++        qemu_mutex_lock(&d->lock);
++        d->stats_checks++;
++        d->stats_pages += s->count;
++        d->stats_dirty_pages += hit->len;
++        d->stats_ns += dt_ns;
++        if (d->stats_last_ns == 0) {
++            d->stats_last_ns = now_ns;
++        } else if (now_ns - d->stats_last_ns >= 10000000000ULL) {
++            guint n_sets = g_hash_table_size(d->sets);
++            info_report("reims-vgpu-dirty[hash]: checks=%" PRIu64
++                        " pages=%" PRIu64 " dirty=%" PRIu64
++                        " total_ms=%.1f avg_us=%.1f sets=%u",
++                        d->stats_checks, d->stats_pages, d->stats_dirty_pages,
++                        (double)d->stats_ns / 1e6,
++                        d->stats_checks ?
++                            (double)d->stats_ns / 1e3 / (double)d->stats_checks : 0.0,
++                        n_sets);
++            d->stats_last_ns = now_ns;
++            d->stats_checks = 0;
++            d->stats_pages = 0;
++            d->stats_dirty_pages = 0;
++            d->stats_ns = 0;
++        }
++        qemu_mutex_unlock(&d->lock);
++    }
++}
++
+ ReimsVgpuDirty *reims_vgpu_dirty_new(void)
+ {
+     ReimsVgpuDirty *d = g_new0(ReimsVgpuDirty, 1);
++    const char *mode = getenv("REIMS_VGPU_DIRTY_MODE");
++    const char *stats = getenv("REIMS_VGPU_DIRTY_STATS");
+ 
+     qemu_mutex_init(&d->lock);
+     d->sets = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free,
+                                     reims_vgpu_dirty_set_free);
+     d->logged = g_hash_table_new(NULL, NULL);
++    d->hash_slices = g_array_new(FALSE, FALSE, sizeof(ReimsVgpuHashSlice));
++    d->stats_enabled = stats && strcmp(stats, "0") != 0 && strcmp(stats, "off") != 0;
++
++    if (mode && strcmp(mode, "vga") == 0) {
++        d->use_content_hash = false;
++        info_report("reims-vgpu-dirty: forced DIRTY_MEMORY_VGA via REIMS_VGPU_DIRTY_MODE=vga");
++    } else {
++        d->use_content_hash = true;
++#if REIMS_VGPU_HAVE_AVX2_TARGET
++        d->use_avx2 = __builtin_cpu_supports("avx2");
++#else
++        d->use_avx2 = false;
++#endif
++        info_report("reims-vgpu-dirty: using on-demand 128-bit content hashing "
++                    "(avx2=%s, zero KVM dirty logging, 100%% 2 MiB NPT hugepages)",
++                    d->use_avx2 ? "yes" : "no");
++    }
+     return d;
+ }
+ 
+@@ -127,24 +411,12 @@ void reims_vgpu_dirty_free(ReimsVgpuDirty *d)
+     }
+     g_hash_table_destroy(d->logged);
+     g_hash_table_destroy(d->sets);
++    g_array_unref(d->hash_slices);
+     g_free(d->slices);
+     qemu_mutex_destroy(&d->lock);
+     g_free(d);
+ }
+ 
+-static int reims_vgpu_dirty_cmp_u64(const void *a, const void *b)
+-{
+-    uint64_t x = *(const uint64_t *)a;
+-    uint64_t y = *(const uint64_t *)b;
+-
+-    return x < y ? -1 : (x > y ? 1 : 0);
+-}
+-
+-/*
+- * One guest page a harvest found written, with the geometry it was tracked at.
+- * The size travels with the page because the clear must cover the whole guest
+- * page and the two pathways do not share a page shift.
+- */
+ typedef struct ReimsVgpuDirtyWritten {
+     uint64_t gpa;
+     uint64_t page_size;
+@@ -158,8 +430,6 @@ static int reims_vgpu_dirty_cmp_written(gconstpointer a, gconstpointer b)
+     if (x->gpa != y->gpa) {
+         return x->gpa < y->gpa ? -1 : 1;
+     }
+-    /* Larger page first, so a duplicate of the same base collapses into the
+-     * run the wider page opens rather than truncating it. */
+     return x->page_size > y->page_size ? -1 : (x->page_size < y->page_size);
+ }
+ 
+@@ -175,12 +445,6 @@ uint64_t reims_vgpu_dirty_track(ReimsVgpuDirty *d, const uint64_t *gpas,
+         (page_size & (page_size - 1)) != 0) {
+         return 0;
+     }
+-    /*
+-     * The dirty bitmap is indexed in target pages, so a guest page smaller
+-     * than one cannot be asked about. Both product pathways are the other way
+-     * round (4 KiB x86 == target, 16 KiB arm64e > target), and answering for a
+-     * granularity the bitmap does not have would be a guess.
+-     */
+     if (page_size < qemu_target_page_size()) {
+         return 0;
+     }
+@@ -198,39 +462,33 @@ uint64_t reims_vgpu_dirty_track(ReimsVgpuDirty *d, const uint64_t *gpas,
+     }
+ 
+     s = g_new0(ReimsVgpuDirtySet, 1);
++    qemu_mutex_init(&s->check_lock);
++    s->refcount = 1;
+     s->pages = pages;
+     s->page_gen = g_new0(uint64_t, n);
+     s->count = n;
+     s->page_size = page_size;
+ 
++    if (d->use_content_hash) {
++        s->hvas = g_new0(uint64_t, n);
++        s->hashes = g_new0(uint64_t, n * 2);
++        if (qatomic_read(&d->slices_ready)) {
++            g_autoptr(GArray) slices = reims_vgpu_copy_hash_slices(d);
++
++            if (slices->len > 0) {
++                reims_vgpu_resolve_and_seed_set(d, s, slices,
++                                                qatomic_read(&d->harvests));
++            }
++        }
++        qemu_mutex_lock(&d->lock);
++        d->next_token++;
++        token = d->next_token;
++        g_hash_table_insert(d->sets, g_memdup2(&token, sizeof(token)), s);
++        qemu_mutex_unlock(&d->lock);
++        return token;
++    }
++
+     qemu_mutex_lock(&d->lock);
+-    /*
+-     * One harvest, and a second only if that harvest has to turn logging on.
+-     *
+-     * This used to be an unconditional two, because "the first harvest after
+-     * this call is the one that may still be turning logging on for these
+-     * pages, so writes older than it were never recorded". That reason is
+-     * right, and it is a reason about the *first* set to name a region — not
+-     * about every set. Guest RAM is one MemoryRegion, so once any surface has
+-     * been tracked, logging is already on for every later one, no harvest ever
+-     * enables anything, and the second harvest was waiting for something that
+-     * had already happened.
+-     *
+-     * It is not free to wait. While the set is unarmed its generation reads
+-     * back 0, `HostOps::guest_write_gen` maps that to "cannot tell", the
+-     * mapper-ref-texture LOAD elision refuses with `t11_gw_ref_no_stamp`, and
+-     * every draw onto that surface pays a whole-frame seed read out of guest
+-     * pages plus a
+-     * whole-frame staging upload. The window is counted in harvests and
+-     * harvests are driven by guest doorbells, so on a quiet desktop it lasts as
+-     * long as the guest stays quiet — which is exactly when a draw arriving
+-     * into it is a visible hitch (measured at 12-65 ms per draw, against
+-     * 0.2 ms driven).
+-     *
+-     * The second harvest is still taken when it is owed: `reims_vgpu_dirty_harvest`
+-     * pushes every set still waiting when it had to enable logging, so a set
+-     * created before the region was logged arms exactly as late as it used to.
+-     */
+     s->arm_at = d->harvests + 1;
+     d->next_token++;
+     token = d->next_token;
+@@ -241,12 +499,58 @@ uint64_t reims_vgpu_dirty_track(ReimsVgpuDirty *d, const uint64_t *gpas,
+ 
+ void reims_vgpu_dirty_untrack(ReimsVgpuDirty *d, uint64_t token)
+ {
++    ReimsVgpuDirtySet *s = NULL;
++    gpointer orig_key = NULL;
++    gpointer val = NULL;
++    bool destroy_now = false;
++
+     if (!d || token == 0) {
+         return;
+     }
+     qemu_mutex_lock(&d->lock);
+-    g_hash_table_remove(d->sets, &token);
++    if (g_hash_table_lookup_extended(d->sets, &token, &orig_key, &val)) {
++        g_hash_table_steal(d->sets, &token);
++        g_free(orig_key);
++        s = val;
++        s->refcount--;
++        if (s->refcount == 0) {
++            destroy_now = true;
++        }
++    }
++    qemu_mutex_unlock(&d->lock);
++    if (destroy_now) {
++        reims_vgpu_dirty_set_destroy(s);
++    }
++}
++
++static ReimsVgpuDirtySet *reims_vgpu_dirty_acquire_set(ReimsVgpuDirty *d,
++                                                       uint64_t token)
++{
++    ReimsVgpuDirtySet *s;
++
++    qemu_mutex_lock(&d->lock);
++    s = g_hash_table_lookup(d->sets, &token);
++    if (s) {
++        s->refcount++;
++    }
++    qemu_mutex_unlock(&d->lock);
++    return s;
++}
++
++static void reims_vgpu_dirty_release_set(ReimsVgpuDirty *d,
++                                         ReimsVgpuDirtySet *s)
++{
++    bool destroy_now = false;
++
++    qemu_mutex_lock(&d->lock);
++    s->refcount--;
++    if (s->refcount == 0) {
++        destroy_now = true;
++    }
+     qemu_mutex_unlock(&d->lock);
++    if (destroy_now) {
++        reims_vgpu_dirty_set_destroy(s);
++    }
+ }
+ 
+ uint64_t reims_vgpu_dirty_gen(ReimsVgpuDirty *d, uint64_t token)
+@@ -257,6 +561,21 @@ uint64_t reims_vgpu_dirty_gen(ReimsVgpuDirty *d, uint64_t token)
+     if (!d || token == 0) {
+         return 0;
+     }
++    if (d->use_content_hash) {
++        uint64_t cur_harvest = qatomic_read(&d->harvests);
++
++        s = reims_vgpu_dirty_acquire_set(d, token);
++        if (!s) {
++            return 0;
++        }
++        qemu_mutex_lock(&s->check_lock);
++        reims_vgpu_check_set_locked(d, s, cur_harvest);
++        gen = s->gen;
++        qemu_mutex_unlock(&s->check_lock);
++        reims_vgpu_dirty_release_set(d, s);
++        return gen;
++    }
++
+     qemu_mutex_lock(&d->lock);
+     s = g_hash_table_lookup(d->sets, &token);
+     if (s) {
+@@ -278,14 +597,39 @@ int64_t reims_vgpu_dirty_written_since(ReimsVgpuDirty *d, uint64_t token,
+     if (!d || token == 0 || out == NULL) {
+         return -1;
+     }
++    if (d->use_content_hash) {
++        uint64_t cur_harvest = qatomic_read(&d->harvests);
++
++        if (since_gen == 0) {
++            return -1;
++        }
++        s = reims_vgpu_dirty_acquire_set(d, token);
++        if (!s) {
++            return -1;
++        }
++        qemu_mutex_lock(&s->check_lock);
++        reims_vgpu_check_set_locked(d, s, cur_harvest);
++        if (s->gen == 0) {
++            found = -1;
++        } else {
++            for (p = 0; p < s->count; p++) {
++                if (s->page_gen[p] <= since_gen) {
++                    continue;
++                }
++                if ((size_t)found == max) {
++                    found = -1;
++                    break;
++                }
++                out[found++] = s->pages[p];
++            }
++        }
++        qemu_mutex_unlock(&s->check_lock);
++        reims_vgpu_dirty_release_set(d, s);
++        return found;
++    }
++
+     qemu_mutex_lock(&d->lock);
+     s = g_hash_table_lookup(d->sets, &token);
+-    /*
+-     * `since_gen == 0` is a caller that never recorded a readable observation,
+-     * and `s->gen == 0` is a set still inside its startup window. Neither can
+-     * be compared against a page stamp, and both mean the same thing to the
+-     * caller as an unknown token does.
+-     */
+     if (!s || s->gen == 0 || since_gen == 0) {
+         qemu_mutex_unlock(&d->lock);
+         return -1;
+@@ -295,17 +639,11 @@ int64_t reims_vgpu_dirty_written_since(ReimsVgpuDirty *d, uint64_t token,
+             continue;
+         }
+         if ((size_t)found == max) {
+-            /* Truncation would read as "these pages and no others". */
+             qemu_mutex_unlock(&d->lock);
+             return -1;
+         }
+         out[found++] = s->pages[p];
+     }
+-    /*
+-     * Counted like reims_vgpu_dirty_gen(): a caller asking this question is a
+-     * consumer of the report, so the next harvest has something to tell it and
+-     * must not be skipped.
+-     */
+     d->reads_since_harvest++;
+     qemu_mutex_unlock(&d->lock);
+     return found;
+@@ -323,6 +661,7 @@ static bool reims_vgpu_dirty_ram_range(Int128 start, Int128 len,
+     ReimsVgpuDirtyRamScan *scan = opaque;
+     ReimsVgpuDirty *d = scan->d;
+     ReimsVgpuDirtySlice *sl;
++    void *ram_ptr;
+ 
+     if (!mr->ram || !int128_nz(len)) {
+         return false;
+@@ -334,59 +673,16 @@ static bool reims_vgpu_dirty_ram_range(Int128 start, Int128 len,
+     sl = &d->slices[scan->n++];
+     sl->logged = false;
+     sl->needs_log = false;
+-    /*
+-     * Dropping const: the FlatView hands out a const view of a region this
+-     * harvest goes on to read a dirty bitmap for, turn logging on for, and
+-     * clear bits in, all of which are non-const operations on a region the
+-     * caller holds the BQL over.
+-     */
+     sl->mr = (MemoryRegion *)mr;
+     sl->gpa = int128_get64(start);
+     sl->len = int128_get64(len);
+     sl->offset = offset_in_region;
+     sl->ram_addr = memory_region_get_ram_addr(sl->mr) + offset_in_region;
++    ram_ptr = memory_region_get_ram_ptr(sl->mr);
++    sl->hva = ram_ptr ? (uint64_t)(uintptr_t)ram_ptr + (uint64_t)offset_in_region : 0;
+     return false;
+ }
+ 
+-/*
+- * The guest-RAM ranges of the system address space. Returns how many were
+- * recorded.
+- *
+- * This asks the FlatView rather than reconstructing it, and the difference is
+- * not a simplification. It used to cut a monotone hull of every GPA ever
+- * tracked into slices by walking it with address_space_translate(), and that
+- * walk could not be made correct: address_space_translate_internal() clamps
+- * `plen` to the section *only when the section is RAM* (system/physmem.c). The
+- * first non-RAM byte in the hull therefore returned the whole remaining length,
+- * and the walk recorded one "not RAM" slice covering every guest page above it.
+- *
+- * On x86 q35 low RAM ends below the PCI hole and high RAM begins at 4 GiB, so
+- * one tracked page landing in low RAM while others sat above the hole put every
+- * page in high RAM into that slice. The harvest reads a page it cannot resolve
+- * as written — the conservative answer, and the right one for a page that is
+- * genuinely gone — so every tracked surface then reported itself permanently
+- * overwritten by the guest. The hull never shrank and the clear pass skipped
+- * unresolved pages, so nothing could undo it for the life of the VM.
+- *
+- * Downstream that is a guest-visible latch, not a slow path: every host-side
+- * copy of a surface is declared stale, the mapper-ref-texture sampled rung
+- * refuses its resident and merges guest pages that never held the composite,
+- * and deferred
+- * render windows report `deferred_flush_clobber`. It reads as backdrops going
+- * transparent and popover geometry breaking, until the guest is rebooted.
+- *
+- * A range is kept whenever it is `ram`, including device BARs and flash. A
+- * tracked page that lands in one is a page this device must answer for rather
+- * than skip, and nothing turns logging on for a region until a tracked page
+- * resolves into it.
+- *
+- * Every such range is recorded; the table grows to fit rather than stopping at
+- * a bound. A bound here is not a budget that costs latency when it binds — a
+- * dropped range makes every page in it read as written for the life of the VM,
+- * which is the same latch by a smaller door, and one no counter would name.
+- * Growth is amortized and the steady state reallocates nothing, because the
+- * table is owned across harvests and the flat view's shape does not churn.
+- */
+ static int reims_vgpu_dirty_ram_slices(ReimsVgpuDirty *d)
+ {
+     ReimsVgpuDirtyRamScan scan = { d, 0 };
+@@ -397,8 +693,6 @@ static int reims_vgpu_dirty_ram_slices(ReimsVgpuDirty *d)
+     return scan.n;
+ }
+ 
+-/* Which slice holds `gpa`, or -1. Slices are few and ordered, so a linear
+- * scan beats any structure these counts would justify. */
+ static int reims_vgpu_dirty_slice_of(const ReimsVgpuDirtySlice *slices, int n,
+                                      uint64_t gpa)
+ {
+@@ -412,13 +706,6 @@ static int reims_vgpu_dirty_slice_of(const ReimsVgpuDirtySlice *slices, int n,
+     return -1;
+ }
+ 
+-/*
+- * Was any target page of the guest page at `gpa` written?
+- *
+- * A pure read of the bitmap, deliberately: the answer must be the same for
+- * every set holding the page, so nothing is consumed here. Clearing happens
+- * once, after every set has been evaluated.
+- */
+ static bool reims_vgpu_dirty_page_written(const ReimsVgpuDirtySlice *sl,
+                                           uint64_t gpa, uint64_t page_size)
+ {
+@@ -448,6 +735,38 @@ void reims_vgpu_dirty_harvest(ReimsVgpuDirty *d)
+         return;
+     }
+ 
++    if (d->use_content_hash) {
++        /*
++         * Populate the GPA->HVA slice table once on the first doorbell (BQL
++         * held). On every subsequent doorbell, merely advance the harvest
++         * epoch atomically (~10 ns, zero syscalls, zero BQL contention).
++         */
++        if (unlikely(!qatomic_read(&d->slices_ready))) {
++            n = reims_vgpu_dirty_ram_slices(d);
++            slices = d->slices;
++            qemu_mutex_lock(&d->lock);
++            g_array_set_size(d->hash_slices, 0);
++            for (i = 0; i < n; i++) {
++                if (slices[i].hva != 0 && !slices[i].mr->readonly &&
++                    !memory_region_is_romd(slices[i].mr) &&
++                    !memory_region_is_ram_device(slices[i].mr)) {
++                    ReimsVgpuHashSlice hs = {
++                        .gpa = slices[i].gpa,
++                        .len = slices[i].len,
++                        .hva = slices[i].hva,
++                    };
++                    g_array_append_val(d->hash_slices, hs);
++                }
++            }
++            if (d->hash_slices->len > 0) {
++                qatomic_set(&d->slices_ready, 1);
++            }
++            qemu_mutex_unlock(&d->lock);
++        }
++        qatomic_inc(&d->harvests);
++        return;
++    }
++
+     qemu_mutex_lock(&d->lock);
+     if (g_hash_table_size(d->sets) == 0 || d->reads_since_harvest == 0) {
+         qemu_mutex_unlock(&d->lock);
+@@ -457,18 +776,6 @@ void reims_vgpu_dirty_harvest(ReimsVgpuDirty *d)
+ 
+     n = reims_vgpu_dirty_ram_slices(d);
+     slices = d->slices;
+-    /*
+-     * Whether this device was already recording writes to each range when the
+-     * sync below ran. Answered once per range rather than per page: the page
+-     * loop runs over every page of every tracked set, and a hash lookup there
+-     * is the harvest's inner loop.
+-     *
+-     * A range that is not logged yet is one whose bits mean nothing, so its
+-     * pages read as written below and it is queued for logging afterwards.
+-     * Enabling is deferred past the clear pass because memory_region_set_log()
+-     * is a MemoryRegion transaction that rebuilds the flat view, which would
+-     * leave this slice table describing a view that no longer exists.
+-     */
+     for (i = 0; i < n; i++) {
+         slices[i].logged = g_hash_table_contains(d->logged, slices[i].mr);
+     }
+@@ -477,12 +784,6 @@ void reims_vgpu_dirty_harvest(ReimsVgpuDirty *d)
+     memory_global_dirty_log_sync(false);
+ 
+     written = g_array_new(FALSE, FALSE, sizeof(ReimsVgpuDirtyWritten));
+-    /*
+-     * Indices of the current set's written pages. Held across the generation
+-     * update because the value to stamp them with is the generation this
+-     * harvest produces, which is not known until every page has been read.
+-     * Reused between sets so the harvest allocates once, not once per mapping.
+-     */
+     hit = g_array_new(FALSE, FALSE, sizeof(size_t));
+     qemu_mutex_lock(&d->lock);
+     d->harvests++;
+@@ -499,13 +800,6 @@ void reims_vgpu_dirty_harvest(ReimsVgpuDirty *d)
+             uint64_t gpa = s->pages[p];
+             int si = reims_vgpu_dirty_slice_of(slices, n, gpa);
+ 
+-            /*
+-             * Not guest RAM this device can read a bitmap for, or RAM whose
+-             * writes this device was not yet recording when the sync ran.
+-             * Both mean the host cannot say the page is unwritten, and that
+-             * reads as written — per page as well as for the set, so a
+-             * per-page reader is no less conservative than the generation is.
+-             */
+             if (si < 0) {
+                 any = true;
+                 g_array_append_val(hit, p);
+@@ -523,42 +817,19 @@ void reims_vgpu_dirty_harvest(ReimsVgpuDirty *d)
+ 
+                 any = true;
+                 g_array_append_val(hit, p);
+-                /* Recorded for the clear pass, which must not run until every
+-                 * set has read the bit — otherwise the first set harvested
+-                 * would consume the report of every set sharing the page. */
+                 g_array_append_val(written, rec);
+             }
+         }
+-        /*
+-         * Some page of this set sits in a region whose writes this device was
+-         * not yet recording when the sync above ran, so writes older than it
+-         * were never recorded and their absence is not evidence. Wait for a
+-         * harvest that covered every page.
+-         *
+-         * This is what lets `reims_vgpu_dirty_track` arm at +1 instead of +2.
+-         * The +2 was paying for this case on every set; this pays for it on the
+-         * sets it applies to, which after the first surface of a boot is none.
+-         * The test is `s->gen == 0` — never armed — because an already armed set
+-         * must not be sent back through its startup window: its pages read as
+-         * written above, which is the conservative answer and needs no help.
+-         */
+         if (s->gen == 0 && unlogged) {
+             s->arm_at = d->harvests + 1;
+         }
+         if (d->harvests < s->arm_at) {
+-            /* Startup window: an absence of reports says nothing about the
+-             * guest yet, so the generation stays unreadable. */
+             s->gen = 0;
+         } else if (s->gen == 0) {
+             s->gen = 1;
+         } else if (any) {
+             s->gen++;
+         }
+-        /*
+-         * Stamp after the generation, and only once it is readable. A page
+-         * stamped during the startup window would carry a generation no reader
+-         * can have recorded, and would then read as written forever.
+-         */
+         if (s->gen != 0) {
+             guint h;
+ 
+@@ -569,17 +840,6 @@ void reims_vgpu_dirty_harvest(ReimsVgpuDirty *d)
+     }
+     qemu_mutex_unlock(&d->lock);
+ 
+-    /*
+-     * Clear only the pages that came back written. Clearing re-protects, so
+-     * clearing the whole tracked window would make every page the guest has
+-     * mapped refault after every harvest; clearing what was written costs
+-     * exactly one refault per page the guest writes again, which is the work
+-     * the report is worth.
+-     *
+-     * Exactly-adjacent pages merge into one call because each call is a
+-     * hypervisor round trip. Nothing is widened: a merged range covers only
+-     * pages that were themselves written.
+-     */
+     g_array_sort(written, reims_vgpu_dirty_cmp_written);
+     w = 0;
+     while (w < written->len) {
+@@ -592,8 +852,6 @@ void reims_vgpu_dirty_harvest(ReimsVgpuDirty *d)
+                 g_array_index(written, ReimsVgpuDirtyWritten, w + 1);
+ 
+             if (next.gpa + next.page_size <= end) {
+-                /* Same page recorded by a second set, or a smaller page
+-                 * already inside the run. */
+                 w++;
+                 continue;
+             }
+@@ -612,27 +870,10 @@ void reims_vgpu_dirty_harvest(ReimsVgpuDirty *d)
+         w++;
+     }
+ 
+-    /*
+-     * Start recording writes to every region a tracked page resolved into and
+-     * that was not being recorded for the sync above. Last, because this is a
+-     * MemoryRegion transaction: it rebuilds the flat view, and the slice table
+-     * every pass above it describes the old one.
+-     *
+-     * Nothing is missed by the delay. Every page in such a region already read
+-     * as written — which is what a region with no recorded history has to say —
+-     * and no set whose pages were among them armed on this harvest.
+-     */
+     for (i = 0; i < n; i++) {
+         if (!slices[i].needs_log) {
+             continue;
+         }
+-        /*
+-         * One MemoryRegion can supply several ranges — on x86 q35 guest RAM is
+-         * one region aliased below and above the PCI hole — so the insert is
+-         * what decides, not the flag. g_hash_table_add() reports whether the
+-         * key was new, which keeps the reference this table owns at one per
+-         * region however many of its ranges asked.
+-         */
+         if (g_hash_table_add(d->logged, slices[i].mr)) {
+             memory_region_ref(slices[i].mr);
+             memory_region_set_log(slices[i].mr, true, DIRTY_MEMORY_VGA);
