@@ -3,12 +3,11 @@
 FROM registry.gitlab.com/qemu-project/qemu/qemu/debian:latest AS builder
 
 ARG VERSION_ARG="0.0.0"
-ARG QEMU_VERSION="11.1.1"
+ARG QEMU_VERSION="11.1.90"
 
-ARG QEMU_REF="c3d48b7d1e89604920e5b81b91140c2ad39a1943"
-ARG REIMS_REF="69a57dd69a6958e946c03b73e02db331f330f435"
-ARG REIMS_QEMU_REF="bd88218da09b86ed9c78bf5f9354168812a7ba6b"
-ARG REIMS_QEMU_BASE="b83371668192a705b878e909c5ae9c1233cbd5fb"
+ARG REIMS_REF="3731afd9b13416a24f74ec27a90b3913aef2dcc0"
+ARG REIMS_QEMU_REF="4571bc5fecb039e8cfd6837e077810fbe074e11b"
+ARG RUST_TOOLCHAIN="nightly-2026-11-03"
 
 ARG DEBIAN_FRONTEND="noninteractive"
 RUN <<EOF_BUILD_DEPS
@@ -16,16 +15,37 @@ RUN <<EOF_BUILD_DEPS
 
   apt-get update
   apt-get install --no-install-recommends -y \
+    binutils \
+    clang \
+    cmake \
     dpkg-dev \
     libbz2-dev \
+    libdbus-1-dev \
+    libdecor-0-dev \
+    libdrm-dev \
+    libegl-dev \
+    libgbm-dev \
+    libgl-dev \
+    libudev-dev \
     libvulkan-dev \
+    libwayland-bin \
+    libwayland-dev \
+    libx11-dev \
+    libxcursor-dev \
+    libxext-dev \
+    libxfixes-dev \
+    libxi-dev \
+    libxkbcommon-dev \
+    libxrandr-dev \
+    libxss-dev \
+    libxtst-dev \
     python3-mako \
     python3-yaml \
     rustup
 
   rustup set profile minimal
-  rustup default stable
-  rustup target add x86_64-unknown-uefi
+  rustup toolchain install "${RUST_TOOLCHAIN}"
+  rustup default "${RUST_TOOLCHAIN}"
 
   rm -rf /var/lib/apt/lists/*
 EOF_BUILD_DEPS
@@ -83,8 +103,7 @@ EOF_VIRGL
 RUN <<EOF_SOURCE
   set -eu
 
-  # Pin the Reims parent repository. It supplies the Rust GPU implementation,
-  # ABI header and GOP source used by the QEMU device integration below.
+  # Pin upstream steelbrain/reims-vgpu and its matching vendor/qemu submodule.
   git init reims
   git -C reims remote add origin https://github.com/steelbrain/reims-vgpu.git
   git -C reims fetch --depth=1 origin "${REIMS_REF}"
@@ -96,8 +115,6 @@ RUN <<EOF_SOURCE
     exit 1
   fi
 
-  # Populate the author's pinned QEMU fork only as the source of the Reims
-  # device delta. The binary itself is built from upstream QEMU 11.1.1 below.
   git -C reims submodule update --init --depth=1 vendor/qemu
 
   actual="$(git -C reims/vendor/qemu rev-parse HEAD)"
@@ -106,99 +123,30 @@ RUN <<EOF_SOURCE
     exit 1
   fi
 
-  # Fetch the exact fork point needed to generate a minimal Reims-only diff.
-  # The range does not need the intervening history; git diff only needs the
-  # two pinned trees.
-  git -C reims/vendor/qemu remote add upstream https://github.com/qemu/qemu.git
-  git -C reims/vendor/qemu fetch --depth=1 upstream "${REIMS_QEMU_BASE}"
-
-  # Fetch the exact upstream QEMU 11.1.1 release commit into a sibling source
-  # directory. Keeping it under reims/vendor preserves Reims' existing Meson
-  # assumption that the parent project is two directories above QEMU.
-  git init reims/vendor/qemu-11.1
-  git -C reims/vendor/qemu-11.1 remote add origin https://github.com/qemu/qemu.git
-  git -C reims/vendor/qemu-11.1 fetch --depth=1 origin "${QEMU_REF}"
-  git -C reims/vendor/qemu-11.1 checkout --detach FETCH_HEAD
-
-  actual="$(git -C reims/vendor/qemu-11.1 rev-parse HEAD)"
-  if [ "$actual" != "${QEMU_REF}" ]; then
-    echo "FAIL: upstream QEMU resolved to $actual instead of ${QEMU_REF}."
-    exit 1
-  fi
-
-  actual="$(cat reims/vendor/qemu-11.1/VERSION)"
+  actual="$(cat reims/vendor/qemu/VERSION)"
   if [ "$actual" != "${QEMU_VERSION}" ]; then
-    echo "FAIL: upstream QEMU reports version $actual instead of ${QEMU_VERSION}."
+    echo "FAIL: Reims QEMU reports version $actual instead of ${QEMU_VERSION}."
     exit 1
   fi
 
-  # Port only the Reims display/device integration onto QEMU 11.1.1. Deliberately
-  # exclude the fork's unrelated vmapple/HVF/ARM changes. Modified integration
-  # files were unchanged upstream between REIMS_QEMU_BASE and QEMU 11.1.1; the
-  # apply --check below also makes future accidental incompatibility fail hard.
-  git -C reims/vendor/qemu diff --binary \
-    "${REIMS_QEMU_BASE}" "${REIMS_QEMU_REF}" -- \
-    hw/display/Kconfig \
-    hw/display/meson.build \
-    hw/display/reims-vgpu-dirty.c \
-    hw/display/reims-vgpu-dirty.h \
-    hw/display/reims-vgpu-mmio.c \
-    hw/display/reims-vgpu-pci.c \
-    hw/display/reims-vgpu-shim.c \
-    hw/display/reims-vgpu-shim.h \
-    hw/display/trace-events \
-    meson_options.txt \
-    > /tmp/reims-qemu.patch
-
-  test -s /tmp/reims-qemu.patch
-  git -C reims/vendor/qemu-11.1 apply --check /tmp/reims-qemu.patch
-  git -C reims/vendor/qemu-11.1 apply --index /tmp/reims-qemu.patch
-
-  # qemux uses QEMU's own display path (VNC/noVNC), so Reims' optional
-  # host-owned winit/X11/Wayland window is unnecessary. Keep the Vulkan backend
-  # itself, but fail loudly if upstream changes the exact Cargo feature line.
-  meson_file="reims/vendor/qemu-11.1/hw/display/meson.build"
-  old="reims_vgpu_cargo_features = '--no-default-features --features backend-vulkan,host-window'"
-  new="reims_vgpu_cargo_features = '--no-default-features --features backend-vulkan'"
-
-  count="$(grep -Fc "$old" "$meson_file" || true)"
-  if [ "$count" -ne 1 ]; then
-    echo "FAIL: expected exactly one Reims host-window Cargo feature line, found $count."
-    exit 1
-  fi
-
-  sed -i "s|$old|$new|" "$meson_file"
-  git -C reims/vendor/qemu-11.1 add hw/display/meson.build
-
-  git -C reims/vendor/qemu-11.1 diff --cached --check
-
-  # Make sure the port stayed in the intended x86/display integration surface.
-  actual="$(git -C reims/vendor/qemu-11.1 diff --cached --name-only | sort)"
-  expected="$(printf '%s\n' \
-    hw/display/Kconfig \
-    hw/display/meson.build \
-    hw/display/reims-vgpu-dirty.c \
-    hw/display/reims-vgpu-dirty.h \
-    hw/display/reims-vgpu-mmio.c \
-    hw/display/reims-vgpu-pci.c \
-    hw/display/reims-vgpu-shim.c \
-    hw/display/reims-vgpu-shim.h \
-    hw/display/trace-events \
-    meson_options.txt | sort)"
-
-  if [ "$actual" != "$expected" ]; then
-    echo "FAIL: unexpected files in the QEMU 11.1 Reims port."
-    printf 'Expected:\n%s\nActual:\n%s\n' "$expected" "$actual"
-    exit 1
-  fi
-
-  # Keep QEMU configure offline after source preparation. These Meson wraps are
-  # needed by the same system-only build configuration used by qemus/qemu.
-  meson subprojects download --sourcedir reims/vendor/qemu-11.1 \
+  # Keep QEMU configure offline after source preparation.
+  meson subprojects download --sourcedir reims/vendor/qemu \
     keycodemapdb \
     berkeley-softfloat-3 \
     berkeley-testfloat-3
 EOF_SOURCE
+
+# Build libreims_vgpu.a, reims-vgpu.pc, and reims-vgpu-compile via upstream xtask.
+RUN <<EOF_REIMS_DIST
+  set -eu
+
+  cd /src/reims
+  RUSTUP_TOOLCHAIN="${RUST_TOOLCHAIN}" cargo xtask dist
+
+  test -s /src/reims/target/dist-vulkan/lib/libreims_vgpu.a
+  test -s /src/reims/target/dist-vulkan/lib/pkgconfig/reims-vgpu.pc
+  test -x /src/reims/target/dist-vulkan/bin/reims-vgpu-compile
+EOF_REIMS_DIST
 
 # General QEMU compatibility patches maintained by qemu-macos.
 COPY patches /tmp/qemu-macos-patches
@@ -208,11 +156,11 @@ RUN <<'EOF_PATCHES'
 
   for patch in /tmp/qemu-macos-patches/*.patch; do
     echo "Applying qemu-macos ${patch##*/}..."
-    git -C /src/reims/vendor/qemu-11.1 apply --recount --check "$patch"
-    git -C /src/reims/vendor/qemu-11.1 apply --recount "$patch"
+    git -C /src/reims/vendor/qemu apply --recount --check "$patch"
+    git -C /src/reims/vendor/qemu apply --recount "$patch"
   done
 
-  git -C /src/reims/vendor/qemu-11.1 diff --check
+  git -C /src/reims/vendor/qemu diff --check
 EOF_PATCHES
 
 RUN <<'EOF_BUILD'
@@ -222,7 +170,7 @@ RUN <<'EOF_BUILD'
   cd /build
 
   multiarch="$(dpkg-architecture -qDEB_HOST_MULTIARCH)"
-  export PKG_CONFIG_PATH="/usr/local/lib/${multiarch}/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+  export PKG_CONFIG_PATH="/src/reims/target/dist-vulkan/lib/pkgconfig:/usr/local/lib/${multiarch}/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
   export LD_LIBRARY_PATH="/usr/local/lib/${multiarch}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
   export DEB_CFLAGS_MAINT_APPEND="-ffile-prefix-map=/src/reims=."
 
@@ -232,7 +180,7 @@ RUN <<'EOF_BUILD'
   printf 'Debian CFLAGS/CPPFLAGS: %s\n' "$extra_cflags"
   printf 'Debian LDFLAGS: %s\n' "$extra_ldflags"
 
-  /src/reims/vendor/qemu-11.1/configure \
+  /src/reims/vendor/qemu/configure \
     --with-pkgversion="Reims ${VERSION_ARG}" \
     --target-list=x86_64-softmmu \
     --prefix=/usr \
@@ -299,6 +247,7 @@ RUN <<'EOF_BUILD'
     --enable-opengl \
     --enable-pixman \
     --enable-png \
+    --enable-reims-vgpu \
     --enable-seccomp \
     --enable-slirp \
     --enable-smartcard \
@@ -314,12 +263,8 @@ RUN <<'EOF_BUILD'
     --enable-vnc \
     --enable-vnc-jpeg \
     --enable-vnc-sasl \
-    --enable-zstd \
-    -Dreims_vgpu_backend=vulkan
+    --enable-zstd
 
-  # Every explicitly enabled QEMU feature above is a hard configure-time
-  # requirement, while the Reims backend is stored as a Meson option so later
-  # Meson regeneration cannot silently switch it away from Vulkan.
   meson configure /build
 
   ninja qemu-system-x86_64
@@ -327,11 +272,22 @@ RUN <<'EOF_BUILD'
   install -Dm755 /build/qemu-system-x86_64 /out/qemu-system-x86_64
   strip --strip-unneeded /out/qemu-system-x86_64
 
-  /out/qemu-system-x86_64 --version | grep -F "QEMU emulator version 11.1.1"
+  install -Dm755 /src/reims/target/dist-vulkan/bin/reims-vgpu-compile /out/reims-vgpu-compile
+  strip --strip-unneeded /out/reims-vgpu-compile
+
+  install -Dm644 /src/reims/firmware/prebuilt/ReimsGraphics.rom /out/ReimsGraphics.rom
+
+  tar -C /src/reims/guest/prebuilt -czf /out/reims-guest-kexts.tar.gz \
+    Graft.kext \
+    ReimsGraphics.kext \
+    RgfxGate.kext \
+    set.toml
+
+  /out/qemu-system-x86_64 --version | grep -F "QEMU emulator version ${QEMU_VERSION}"
 
   # Reims is compiled into this QEMU binary rather than loaded as a QEMU module.
-  /out/qemu-system-x86_64 -device reims-vgpu-pci,help >/dev/null 2>&1 || {
-    echo "FAIL: reims-vgpu-pci is not registered in the built QEMU binary."
+  /out/qemu-system-x86_64 -device reims-graphics-pci,help >/dev/null 2>&1 || {
+    echo "FAIL: reims-graphics-pci is not registered in the built QEMU binary."
     exit 1
   }
 
@@ -344,47 +300,45 @@ RUN <<'EOF_BUILD'
     echo "FAIL: QEMU was not built with the /usr/share/qemu data path."
     exit 1
   }
-
-  # Build the EFI GOP option ROM used by the same reims-vgpu-pci function.
-  /src/reims/crates/reims-vgpu-efi/scripts/reims-vgpu-efi-rom/reims-vgpu-efi-rom.sh
-  install -Dm644 \
-    /src/reims/crates/reims-vgpu-efi/out/reims-vgpu-gop.rom \
-    /out/reims-vgpu-gop.rom
 EOF_BUILD
 
-# Test the produced executable inside the actual qemux/qemu runtime image.
-# Modules stay disabled so the custom executable does not depend on external
-# QEMU modules even if the Debian package receives a point-release update.
+# Test the produced executables inside the actual qemux/qemu runtime image.
 FROM qemux/qemu:latest AS verify
 
+ARG QEMU_VERSION="11.1.90"
+
 COPY --from=builder /out/qemu-system-x86_64 /tmp/qemu-system-x86_64
-COPY --from=builder /out/reims-vgpu-gop.rom /tmp/reims-vgpu-gop.rom
+COPY --from=builder /out/reims-vgpu-compile /tmp/reims-vgpu-compile
+COPY --from=builder /out/ReimsGraphics.rom /tmp/ReimsGraphics.rom
+COPY --from=builder /out/reims-guest-kexts.tar.gz /tmp/reims-guest-kexts.tar.gz
 
 RUN <<'EOF_VERIFY'
   set -eu
 
   binary=/tmp/qemu-system-x86_64
-  rom=/tmp/reims-vgpu-gop.rom
+  helper=/tmp/reims-vgpu-compile
+  rom=/tmp/ReimsGraphics.rom
+  kexts=/tmp/reims-guest-kexts.tar.gz
 
-  deps="$(ldd "$binary" 2>&1)"
-  printf '%s\n' "$deps"
-  if printf '%s\n' "$deps" | grep -q 'not found'; then
-    echo "FAIL: one or more QEMU runtime dependencies could not be resolved."
-    exit 1
-  fi
+  for bin in "$binary" "$helper"; do
+    echo "Checking shared libraries for ${bin}..."
+    deps="$(ldd "$bin" 2>&1)"
+    printf '%s\n' "$deps"
+    if printf '%s\n' "$deps" | grep -q 'not found'; then
+      echo "FAIL: one or more runtime dependencies of ${bin} could not be resolved."
+      exit 1
+    fi
+  done
 
-  # Eager binding is intentionally only a publication-time compatibility test.
-  # dockur/macOS does not need LD_BIND_NOW when it later copies this executable.
   LD_BIND_NOW=1 "$binary" --version \
-    | grep -F "QEMU emulator version 11.1.1"
+    | grep -F "QEMU emulator version ${QEMU_VERSION}"
 
-  # Probe normal QEMU operation separately from eager ELF binding. The binary
-  # is built with QEMU modules disabled, so no QEMU_MODULE_DIR override is needed.
-  if ! "$binary" -device reims-vgpu-pci,help >/tmp/reims-pci-help 2>&1; then
+  if ! "$binary" -device reims-graphics-pci,help >/tmp/reims-pci-help 2>&1; then
     cat /tmp/reims-pci-help
-    echo "FAIL: reims-vgpu-pci is not usable in the qemux/qemu runtime."
+    echo "FAIL: reims-graphics-pci is not usable in the qemux/qemu runtime."
     exit 1
   fi
+  cat /tmp/reims-pci-help
 
   "$binary" -help >/tmp/qemu-help 2>&1
   grep -F -- "-vnc " /tmp/qemu-help >/dev/null || {
@@ -405,15 +359,21 @@ RUN <<'EOF_VERIFY'
   }
 
   test -s "$rom"
-
   sig="$(xxd -p -l 2 "$rom")"
   if [ "$sig" != "55aa" ]; then
-    echo "FAIL: Reims GOP ROM does not start with the PCI option-ROM signature."
+    echo "FAIL: ReimsGraphics.rom does not start with the PCI option-ROM signature."
     exit 1
   fi
 
+  tar -tzf "$kexts" | grep -Fx "set.toml" >/dev/null
+  tar -tzf "$kexts" | grep -Fx "Graft.kext/Contents/MacOS/Graft" >/dev/null
+  tar -tzf "$kexts" | grep -Fx "ReimsGraphics.kext/Contents/MacOS/ReimsGraphics" >/dev/null
+  tar -tzf "$kexts" | grep -Fx "RgfxGate.kext/Contents/MacOS/RgfxGate" >/dev/null
+
   install -Dm755 "$binary" /out/qemu-system-x86_64
-  install -Dm644 "$rom" /out/reims-vgpu-gop.rom
+  install -Dm755 "$helper" /out/reims-vgpu-compile
+  install -Dm644 "$rom" /out/ReimsGraphics.rom
+  install -Dm644 "$kexts" /out/reims-guest-kexts.tar.gz
 EOF_VERIFY
 
 FROM scratch AS artifact
@@ -425,4 +385,6 @@ LABEL org.opencontainers.image.title="QEMU macOS" \
       org.opencontainers.image.version="${VERSION_ARG}"
 
 COPY --from=verify /out/qemu-system-x86_64 /usr/bin/qemu-system-x86_64
-COPY --from=verify /out/reims-vgpu-gop.rom /usr/share/qemu/reims-vgpu-gop.rom
+COPY --from=verify /out/reims-vgpu-compile /usr/bin/reims-vgpu-compile
+COPY --from=verify /out/ReimsGraphics.rom /usr/share/qemu/ReimsGraphics.rom
+COPY --from=verify /out/reims-guest-kexts.tar.gz /usr/share/qemu/reims-guest-kexts.tar.gz

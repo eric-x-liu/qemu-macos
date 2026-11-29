@@ -182,12 +182,13 @@ index df0d33a..83b5af4 100644
  static bool is_host_compat_vendor(CPUX86State *env)
  {
      char host_vendor[CPUID_VENDOR_SZ + 1];
-@@ -2293,6 +2446,11 @@ int kvm_arch_init_vcpu(CPUState *cs)
+@@ -2241,9 +2406,15 @@ int kvm_arch_init_vcpu(CPUState *cs, Error **errp)
+     int max_nested_state_len;
      int r;
-     Error *local_err = NULL;
  
 +    r = kvm_apply_performance_core_affinity(cs);
 +    if (r < 0) {
++        error_setg_errno(errp, -r, "failed kvm_apply_performance_core_affinity");
 +        return r;
 +    }
 +
