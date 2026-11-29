@@ -1,0 +1,1385 @@
+From: Eric X. Liu <eric@ericxliu.me>
+Date: Sat, 28 Nov 2026 22:35:00 -0800
+Subject: [PATCH] reims-vgpu-dirty: use Linux UFFD_FEATURE_WP_ASYNC + PAGEMAP_SCAN
+
+Enabling DIRTY_MEMORY_VGA (KVM_MEM_LOG_DIRTY_PAGES) on the whole guest RAM
+MemoryRegion permanently shatters 100% of KVM 2 MiB NPT hugepages to 4 KiB
+and triggers global dirty-log clear / write-protect fault storms across
+unrelated guest workloads.
+
+On Linux >= 6.7 with UFFD_FEATURE_WP_ASYNC and PAGEMAP_SCAN, register guest
+RAM with UFFDIO_REGISTER_MODE_WP (which preserves 2 MiB NPT hugepages on all
+untracked memory) and write-protect only actively tracked GPU surface pages.
+Harvests query only armed tracked HVA runs via PAGEMAP_SCAN with
+PM_SCAN_WP_MATCHING | PM_SCAN_CHECK_WPASYNC, atomically reading and re-arming
+only written 4 KiB pages. Untracked pages are immediately unprotected.
+
+Set REIMS_VGPU_DIRTY_MODE=vga to force the legacy DIRTY_MEMORY_VGA path, or
+REIMS_VGPU_DIRTY_STATS=1 for periodic harvest diagnostics.
+---
+ hw/display/reims-vgpu-dirty.c | 1101 +++++++++++++++++++++++++++++++++--------
+ 1 file changed, 891 insertions(+), 210 deletions(-)
+
+diff --git a/hw/display/reims-vgpu-dirty.c b/hw/display/reims-vgpu-dirty.c
+index b7f216a..f51cd03 100644
+--- a/hw/display/reims-vgpu-dirty.c
++++ b/hw/display/reims-vgpu-dirty.c
+@@ -1,12 +1,17 @@
+ /*
+- * reims-vgpu: guest-write tracking over the hypervisor dirty bitmap.
++ * reims-vgpu: guest-write tracking over the hypervisor dirty bitmap, or on
++ * Linux >= 6.7 over per-page UFFD_FEATURE_WP_ASYNC + PAGEMAP_SCAN so only
++ * actively tracked GPU surface pages are write-protected and the rest of
++ * guest RAM preserves 2 MiB KVM NPT hugepages.
+  *
+  * SPDX-License-Identifier: GPL-2.0-or-later
+  */
+ 
+ #include "qemu/osdep.h"
+ #include "qemu/thread.h"
++#include "qemu/timer.h"
+ #include "qemu/rcu.h"
++#include "qemu/error-report.h"
+ #include "exec/target_page.h"
+ #include "system/address-spaces.h"
+ #include "system/memory.h"
+@@ -15,6 +20,31 @@
+ 
+ #include "reims-vgpu-dirty.h"
+ 
++#ifdef __linux__
++#include <fcntl.h>
++#include <linux/fs.h>
++#include <linux/userfaultfd.h>
++#include <sys/ioctl.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++#ifndef UFFD_USER_MODE_ONLY
++#define UFFD_USER_MODE_ONLY 1
++#endif
++#ifndef UFFD_FEATURE_WP_ASYNC
++#define UFFD_FEATURE_WP_ASYNC (1 << 15)
++#endif
++#ifndef UFFD_FEATURE_WP_UNPOPULATED
++#define UFFD_FEATURE_WP_UNPOPULATED (1 << 13)
++#endif
++#endif /* __linux__ */
++
++#if defined(__linux__) && defined(PAGEMAP_SCAN) && (UINTPTR_MAX == UINT64_MAX)
++#define REIMS_VGPU_HAVE_UFFD_WP_ASYNC 1
++#else
++#define REIMS_VGPU_HAVE_UFFD_WP_ASYNC 0
++#endif
++
+ /*
+  * One guest-RAM range of the system address space. A tracked page is resolved
+  * against this table by address, so one entry serves every page that lands in
+@@ -26,6 +56,7 @@ typedef struct ReimsVgpuDirtySlice {
+     uint64_t len;           /* bytes covered */
+     ram_addr_t ram_addr;    /* ram_addr_t of `gpa` */
+     hwaddr offset;          /* offset of `gpa` within mr */
++    uint64_t hva;           /* host VA of `gpa` (0 if unavailable) */
+     /* Whether this device was already recording writes to the range when this
+      * harvest's sync ran, and whether a tracked page asked it to start. Held
+      * per slice rather than in parallel arrays because they are read in the
+@@ -34,6 +65,31 @@ typedef struct ReimsVgpuDirtySlice {
+     bool needs_log;
+ } ReimsVgpuDirtySlice;
+ 
++#if REIMS_VGPU_HAVE_UFFD_WP_ASYNC
++typedef struct ReimsVgpuUffdRegion {
++    MemoryRegion *mr;
++    uint64_t base;
++    uint64_t size;
++} ReimsVgpuUffdRegion;
++
++typedef struct ReimsVgpuTrackedPage {
++    uint64_t hva;
++    uint32_t refcount;
++    bool armed;
++} ReimsVgpuTrackedPage;
++
++typedef struct ReimsVgpuHvaRun {
++    uint64_t start;
++    uint64_t end;
++} ReimsVgpuHvaRun;
++
++typedef struct ReimsVgpuRegSlice {
++    uint64_t gpa;
++    uint64_t len;
++    uint64_t hva;
++} ReimsVgpuRegSlice;
++#endif
++
+ /* A tracked page set: one mapping incarnation's guest storage. */
+ typedef struct ReimsVgpuDirtySet {
+     uint64_t *pages;        /* sorted, deduplicated, page-aligned */
+@@ -45,6 +101,11 @@ typedef struct ReimsVgpuDirtySet {
+      * discard exactly the pages that moved.
+      */
+     uint64_t *page_gen;
++#if REIMS_VGPU_HAVE_UFFD_WP_ASYNC
++    /* Parallel to `pages`: resolved host VA once registered in tracked_hvas,
++     * or 0 while waiting for its MemoryRegion to be UFFD-registered. */
++    uint64_t *hvas;
++#endif
+     size_t count;
+     uint64_t page_size;
+     uint64_t gen;           /* 0 until armed */
+@@ -52,41 +113,42 @@ typedef struct ReimsVgpuDirtySet {
+ } ReimsVgpuDirtySet;
+ 
+ struct ReimsVgpuDirty {
++    /*
++     * Lock ordering: uffd_lock (outer, held across Linux UFFD/pagemap ioctls)
++     * -> lock (inner leaf lock, never held across syscalls).
++     */
++    QemuMutex uffd_lock;
+     QemuMutex lock;
+     GHashTable *sets;       /* token -> ReimsVgpuDirtySet* */
+     uint64_t next_token;
+     /*
+      * Regions this device turned DIRTY_MEMORY_VGA logging on for, referenced
+-     * so the pointers stay valid until we turn it back off. Logging stays on
+-     * for the device's life: toggling it per surface re-protects the whole
+-     * region each time, and the guest's entire working set would refault for a
+-     * saving this device never collects.
++     * so the pointers stay valid until we turn it back off.
+      */
+     GHashTable *logged;     /* MemoryRegion* -> itself */
+-    /*
+-     * The guest-RAM ranges of the system address space, rebuilt at the top of
+-     * each harvest and owned across harvests only so the steady state does not
+-     * allocate. Grown to whatever the flat view reports and never bounded: a
+-     * range this table dropped would read as written for every page in it, for
+-     * the life of the VM, with nothing to say so — which is precisely the
+-     * failure the flat view walk replaced.
+-     *
+-     * Measured at 5 ranges on x86 q35 with this device, unchanged across a
+-     * driven boot including the load phase. So this is not a table under
+-     * pressure, and the growth is not there to serve a reach anyone has seen.
+-     * It is here because the alternative to growing is dropping, and dropping
+-     * is unobservable from the guest side and permanent.
+-     */
+     ReimsVgpuDirtySlice *slices;
+     int slices_cap;
+     uint64_t harvests;
+-    /*
+-     * Generation reads since the last harvest. A harvest nothing has consumed
+-     * since the previous one cannot tell any reader something it does not
+-     * already know, so it is skipped — which collapses a burst of doorbell
+-     * writes into one sync.
+-     */
+     uint64_t reads_since_harvest;
++
++#if REIMS_VGPU_HAVE_UFFD_WP_ASYNC
++    bool use_uffd_wp;
++    int uffd;
++    int pm_fd;
++    uint64_t host_page_size;
++    GHashTable *uffd_regions;     /* MemoryRegion* -> ReimsVgpuUffdRegion* */
++    GHashTable *uffd_failed;      /* MemoryRegion* -> itself */
++    GHashTable *tracked_hvas;     /* uint64_t* (&tp->hva) -> ReimsVgpuTrackedPage* */
++    GArray *pending_unprotect;    /* uint64_t host-page HVAs */
++    GArray *armed_runs;           /* ReimsVgpuHvaRun */
++    bool armed_runs_dirty;
++    GArray *reg_slices;           /* ReimsVgpuRegSlice (cached for fast track) */
++    bool stats_enabled;
++    uint64_t stats_last_ns;
++    uint64_t stats_harvests;
++    uint64_t stats_written_pages;
++    uint64_t stats_harvest_ns;
++#endif
+ };
+ 
+ static void reims_vgpu_dirty_set_free(gpointer p)
+@@ -95,17 +157,289 @@ static void reims_vgpu_dirty_set_free(gpointer p)
+ 
+     g_free(s->pages);
+     g_free(s->page_gen);
++#if REIMS_VGPU_HAVE_UFFD_WP_ASYNC
++    g_free(s->hvas);
++#endif
+     g_free(s);
+ }
+ 
++static int reims_vgpu_dirty_cmp_u64(const void *a, const void *b)
++{
++    uint64_t x = *(const uint64_t *)a;
++    uint64_t y = *(const uint64_t *)b;
++
++    return x < y ? -1 : (x > y ? 1 : 0);
++}
++
++#if REIMS_VGPU_HAVE_UFFD_WP_ASYNC
++static guint reims_vgpu_hva_hash(gconstpointer v)
++{
++    uint64_t x = (uint64_t)(uintptr_t)v >> 12;
++
++    x ^= x >> 32;
++    return (guint)(x * 2654435761U);
++}
++
++static gboolean reims_vgpu_hva_equal(gconstpointer a, gconstpointer b)
++{
++    return a == b;
++}
++
++static void reims_vgpu_uffd_wp_runs(int uffd, uint64_t *hvas, size_t count,
++                                    uint64_t host_ps, bool protect)
++{
++    size_t i = 0;
++
++    if (count == 0) {
++        return;
++    }
++    qsort(hvas, count, sizeof(*hvas), reims_vgpu_dirty_cmp_u64);
++    while (i < count) {
++        uint64_t start = hvas[i];
++        uint64_t end = start + host_ps;
++
++        while (i + 1 < count) {
++            if (hvas[i + 1] < end) {
++                i++;
++                continue;
++            }
++            if (hvas[i + 1] != end) {
++                break;
++            }
++            end += host_ps;
++            i++;
++        }
++        struct uffdio_writeprotect wp = {
++            .range = { .start = start, .len = end - start },
++            .mode = protect ? UFFDIO_WRITEPROTECT_MODE_WP : 0,
++        };
++        if (ioctl(uffd, UFFDIO_WRITEPROTECT, &wp) < 0) {
++            /* Ignore ENOENT/EINVAL on transient/unmapped pages during teardown */
++            if (errno != ENOENT && errno != EINVAL) {
++                warn_report("reims-vgpu-dirty: UFFDIO_WRITEPROTECT(%s, 0x%"
++                            PRIx64 "+0x%" PRIx64 ") failed: %s",
++                            protect ? "wp" : "unwp", start, end - start,
++                            strerror(errno));
++            }
++        }
++        i++;
++    }
++}
++
++static bool reims_vgpu_uffd_init(ReimsVgpuDirty *d)
++{
++    const char *mode = getenv("REIMS_VGPU_DIRTY_MODE");
++    const char *stats = getenv("REIMS_VGPU_DIRTY_STATS");
++    long ps = sysconf(_SC_PAGESIZE);
++    struct uffdio_api api;
++    int uffd = -1;
++    int pm_fd = -1;
++
++    if (mode && strcmp(mode, "vga") == 0) {
++        info_report("reims-vgpu-dirty: forced DIRTY_MEMORY_VGA via REIMS_VGPU_DIRTY_MODE=vga");
++        return false;
++    }
++    if (ps <= 0 || ((uint64_t)ps & ((uint64_t)ps - 1)) != 0 ||
++        (uint64_t)ps > qemu_target_page_size()) {
++        return false;
++    }
++
++    uffd = syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY);
++    if (uffd < 0) {
++        uffd = syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK);
++    }
++    if (uffd < 0) {
++        warn_report("reims-vgpu-dirty: userfaultfd unavailable (%s), falling back to DIRTY_MEMORY_VGA",
++                    strerror(errno));
++        return false;
++    }
++
++    memset(&api, 0, sizeof(api));
++    api.api = UFFD_API;
++    api.features = UFFD_FEATURE_WP_ASYNC | UFFD_FEATURE_WP_UNPOPULATED;
++    if (ioctl(uffd, UFFDIO_API, &api) < 0) {
++        memset(&api, 0, sizeof(api));
++        api.api = UFFD_API;
++        api.features = UFFD_FEATURE_WP_ASYNC;
++        if (ioctl(uffd, UFFDIO_API, &api) < 0) {
++            warn_report("reims-vgpu-dirty: UFFDIO_API(WP_ASYNC) failed (%s), falling back to DIRTY_MEMORY_VGA",
++                        strerror(errno));
++            close(uffd);
++            return false;
++        }
++    }
++    if (!(api.features & UFFD_FEATURE_WP_ASYNC)) {
++        warn_report("reims-vgpu-dirty: kernel lacks UFFD_FEATURE_WP_ASYNC, falling back to DIRTY_MEMORY_VGA");
++        close(uffd);
++        return false;
++    }
++
++    pm_fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
++    if (pm_fd < 0) {
++        warn_report("reims-vgpu-dirty: open(/proc/self/pagemap) failed (%s), falling back to DIRTY_MEMORY_VGA",
++                    strerror(errno));
++        close(uffd);
++        return false;
++    }
++
++    /* Probe PAGEMAP_SCAN ioctl support on a zero-length range. */
++    struct pm_scan_arg probe;
++    memset(&probe, 0, sizeof(probe));
++    probe.size = sizeof(probe);
++    probe.flags = PM_SCAN_CHECK_WPASYNC;
++    probe.start = (uint64_t)ps;
++    probe.end = (uint64_t)ps;
++    probe.category_mask = PAGE_IS_WRITTEN;
++    probe.return_mask = PAGE_IS_WRITTEN;
++    if (ioctl(pm_fd, PAGEMAP_SCAN, &probe) < 0 &&
++        (errno == ENOTTY || errno == ENOSYS || errno == EOPNOTSUPP)) {
++        warn_report("reims-vgpu-dirty: PAGEMAP_SCAN unsupported (%s), falling back to DIRTY_MEMORY_VGA",
++                    strerror(errno));
++        close(pm_fd);
++        close(uffd);
++        return false;
++    }
++
++    d->uffd = uffd;
++    d->pm_fd = pm_fd;
++    d->host_page_size = (uint64_t)ps;
++    d->uffd_regions = g_hash_table_new_full(NULL, NULL, NULL, g_free);
++    d->uffd_failed = g_hash_table_new(NULL, NULL);
++    d->tracked_hvas = g_hash_table_new_full(reims_vgpu_hva_hash,
++                                            reims_vgpu_hva_equal,
++                                            NULL, g_free);
++    d->pending_unprotect = g_array_new(FALSE, FALSE, sizeof(uint64_t));
++    d->armed_runs = g_array_new(FALSE, FALSE, sizeof(ReimsVgpuHvaRun));
++    d->reg_slices = g_array_new(FALSE, FALSE, sizeof(ReimsVgpuRegSlice));
++    d->armed_runs_dirty = false;
++    d->stats_enabled = stats && strcmp(stats, "0") != 0 && strcmp(stats, "off") != 0;
++    d->use_uffd_wp = true;
++    info_report("reims-vgpu-dirty: using Linux UFFD_FEATURE_WP_ASYNC + PAGEMAP_SCAN "
++                "(per-page dirty tracking, preserves 2 MiB KVM NPT hugepages)");
++    return true;
++}
++
++/* Caller holds d->lock. */
++static void reims_vgpu_dirty_rebuild_armed_runs_locked(ReimsVgpuDirty *d)
++{
++    g_autoptr(GArray) hvas = NULL;
++    GHashTableIter it;
++    gpointer key, val;
++    guint i = 0;
++
++    g_array_set_size(d->armed_runs, 0);
++    if (g_hash_table_size(d->tracked_hvas) == 0) {
++        d->armed_runs_dirty = false;
++        return;
++    }
++
++    hvas = g_array_sized_new(FALSE, FALSE, sizeof(uint64_t),
++                             g_hash_table_size(d->tracked_hvas));
++    g_hash_table_iter_init(&it, d->tracked_hvas);
++    while (g_hash_table_iter_next(&it, &key, &val)) {
++        ReimsVgpuTrackedPage *tp = val;
++
++        if (tp->armed) {
++            g_array_append_val(hvas, tp->hva);
++        }
++    }
++    if (hvas->len > 0) {
++        qsort(hvas->data, hvas->len, sizeof(uint64_t), reims_vgpu_dirty_cmp_u64);
++        while (i < hvas->len) {
++            uint64_t start = g_array_index(hvas, uint64_t, i);
++            uint64_t end = start + d->host_page_size;
++
++            while (i + 1 < hvas->len) {
++                uint64_t nxt = g_array_index(hvas, uint64_t, i + 1);
++
++                if (nxt == end) {
++                    end += d->host_page_size;
++                    i++;
++                } else if (nxt < end) {
++                    i++;
++                } else {
++                    break;
++                }
++            }
++            ReimsVgpuHvaRun run = { start, end };
++            g_array_append_val(d->armed_runs, run);
++            i++;
++        }
++    }
++    d->armed_runs_dirty = false;
++}
++
++/* Caller holds d->lock. Returns 0 if gpa not in any already-registered slice. */
++static uint64_t reims_vgpu_lookup_reg_hva_locked(const ReimsVgpuDirty *d,
++                                                 uint64_t gpa,
++                                                 uint64_t page_size)
++{
++    guint i;
++
++    for (i = 0; i < d->reg_slices->len; i++) {
++        const ReimsVgpuRegSlice *rs =
++            &g_array_index(d->reg_slices, ReimsVgpuRegSlice, i);
++
++        if (gpa >= rs->gpa && gpa - rs->gpa + page_size <= rs->len) {
++            return rs->hva + (gpa - rs->gpa);
++        }
++    }
++    return 0;
++}
++
++/* Caller holds d->lock. */
++static void reims_vgpu_release_set_hvas_locked(ReimsVgpuDirty *d,
++                                               ReimsVgpuDirtySet *s)
++{
++    size_t p;
++
++    if (!s->hvas) {
++        return;
++    }
++    for (p = 0; p < s->count; p++) {
++        uint64_t base = s->hvas[p];
++        uint64_t off;
++
++        if (base == 0) {
++            continue;
++        }
++        for (off = 0; off < s->page_size; off += d->host_page_size) {
++            uint64_t sub = base + off;
++            ReimsVgpuTrackedPage *tp =
++                g_hash_table_lookup(d->tracked_hvas, (gpointer)(uintptr_t)sub);
++
++            if (!tp) {
++                continue;
++            }
++            if (tp->refcount > 1) {
++                tp->refcount--;
++            } else {
++                if (tp->armed) {
++                    g_array_append_val(d->pending_unprotect, sub);
++                    d->armed_runs_dirty = true;
++                }
++                g_hash_table_remove(d->tracked_hvas, (gpointer)(uintptr_t)sub);
++            }
++        }
++        s->hvas[p] = 0;
++    }
++}
++#endif /* REIMS_VGPU_HAVE_UFFD_WP_ASYNC */
++
+ ReimsVgpuDirty *reims_vgpu_dirty_new(void)
+ {
+     ReimsVgpuDirty *d = g_new0(ReimsVgpuDirty, 1);
+ 
++    qemu_mutex_init(&d->uffd_lock);
+     qemu_mutex_init(&d->lock);
+     d->sets = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free,
+                                     reims_vgpu_dirty_set_free);
+     d->logged = g_hash_table_new(NULL, NULL);
++#if REIMS_VGPU_HAVE_UFFD_WP_ASYNC
++    d->uffd = -1;
++    d->pm_fd = -1;
++    reims_vgpu_uffd_init(d);
++#endif
+     return d;
+ }
+ 
+@@ -117,6 +451,33 @@ void reims_vgpu_dirty_free(ReimsVgpuDirty *d)
+     if (!d) {
+         return;
+     }
++#if REIMS_VGPU_HAVE_UFFD_WP_ASYNC
++    if (d->use_uffd_wp) {
++        g_hash_table_iter_init(&it, d->uffd_regions);
++        while (g_hash_table_iter_next(&it, &key, &val)) {
++            ReimsVgpuUffdRegion *ur = val;
++            struct uffdio_range range = {
++                .start = ur->base,
++                .len = ur->size,
++            };
++
++            (void)ioctl(d->uffd, UFFDIO_UNREGISTER, &range);
++            memory_region_unref(ur->mr);
++        }
++        g_hash_table_destroy(d->uffd_regions);
++        g_hash_table_destroy(d->uffd_failed);
++        g_hash_table_destroy(d->tracked_hvas);
++        g_array_unref(d->pending_unprotect);
++        g_array_unref(d->armed_runs);
++        g_array_unref(d->reg_slices);
++        if (d->pm_fd >= 0) {
++            close(d->pm_fd);
++        }
++        if (d->uffd >= 0) {
++            close(d->uffd);
++        }
++    }
++#endif
+     /* BQL: memory_region_set_log is a MemoryRegion transaction. */
+     g_hash_table_iter_init(&it, d->logged);
+     while (g_hash_table_iter_next(&it, &key, &val)) {
+@@ -129,17 +490,10 @@ void reims_vgpu_dirty_free(ReimsVgpuDirty *d)
+     g_hash_table_destroy(d->sets);
+     g_free(d->slices);
+     qemu_mutex_destroy(&d->lock);
++    qemu_mutex_destroy(&d->uffd_lock);
+     g_free(d);
+ }
+ 
+-static int reims_vgpu_dirty_cmp_u64(const void *a, const void *b)
+-{
+-    uint64_t x = *(const uint64_t *)a;
+-    uint64_t y = *(const uint64_t *)b;
+-
+-    return x < y ? -1 : (x > y ? 1 : 0);
+-}
+-
+ /*
+  * One guest page a harvest found written, with the geometry it was tracked at.
+  * The size travels with the page because the clear must cover the whole guest
+@@ -170,17 +524,14 @@ uint64_t reims_vgpu_dirty_track(ReimsVgpuDirty *d, const uint64_t *gpas,
+     uint64_t *pages;
+     uint64_t token;
+     size_t i, n;
++#if REIMS_VGPU_HAVE_UFFD_WP_ASYNC
++    g_autoptr(GArray) to_arm = NULL;
++#endif
+ 
+     if (!d || !gpas || count == 0 || page_size == 0 ||
+         (page_size & (page_size - 1)) != 0) {
+         return 0;
+     }
+-    /*
+-     * The dirty bitmap is indexed in target pages, so a guest page smaller
+-     * than one cannot be asked about. Both product pathways are the other way
+-     * round (4 KiB x86 == target, 16 KiB arm64e > target), and answering for a
+-     * granularity the bitmap does not have would be a guess.
+-     */
+     if (page_size < qemu_target_page_size()) {
+         return 0;
+     }
+@@ -200,37 +551,100 @@ uint64_t reims_vgpu_dirty_track(ReimsVgpuDirty *d, const uint64_t *gpas,
+     s = g_new0(ReimsVgpuDirtySet, 1);
+     s->pages = pages;
+     s->page_gen = g_new0(uint64_t, n);
++#if REIMS_VGPU_HAVE_UFFD_WP_ASYNC
++    if (d->use_uffd_wp) {
++        s->hvas = g_new0(uint64_t, n);
++        to_arm = g_array_new(FALSE, FALSE, sizeof(uint64_t));
++    }
++#endif
+     s->count = n;
+     s->page_size = page_size;
+ 
++#if REIMS_VGPU_HAVE_UFFD_WP_ASYNC
++    if (d->use_uffd_wp) {
++        /*
++         * Lock ordering: uffd_lock -> lock.
++         * Arm newly tracked pages right here whenever their MemoryRegion is
++         * already UFFD-registered so the set keeps the exact same 1-harvest
++         * arming window as DIRTY_MEMORY_VGA (no extra t11_gw_ref_no_stamp
++         * draw hitch).
++         */
++        qemu_mutex_lock(&d->uffd_lock);
++        qemu_mutex_lock(&d->lock);
++        s->arm_at = d->harvests + 1;
++        d->next_token++;
++        token = d->next_token;
++        if (d->reg_slices->len > 0) {
++            for (i = 0; i < n; i++) {
++                uint64_t hva =
++                    reims_vgpu_lookup_reg_hva_locked(d, s->pages[i], page_size);
++                uint64_t off;
++
++                if (hva == 0) {
++                    continue;
++                }
++                s->hvas[i] = hva;
++                for (off = 0; off < page_size; off += d->host_page_size) {
++                    uint64_t sub = hva + off;
++                    ReimsVgpuTrackedPage *tp = g_hash_table_lookup(
++                        d->tracked_hvas, (gpointer)(uintptr_t)sub);
++
++                    if (tp) {
++                        tp->refcount++;
++                        if (!tp->armed) {
++                            g_array_append_val(to_arm, sub);
++                        }
++                    } else {
++                        tp = g_new0(ReimsVgpuTrackedPage, 1);
++                        tp->hva = sub;
++                        tp->refcount = 1;
++                        tp->armed = false;
++                        g_hash_table_insert(d->tracked_hvas,
++                                            (gpointer)(uintptr_t)sub, tp);
++                        g_array_append_val(to_arm, sub);
++                    }
++                }
++            }
++        }
++        g_hash_table_insert(d->sets, g_memdup2(&token, sizeof(token)), s);
++        qemu_mutex_unlock(&d->lock);
++
++        if (to_arm->len > 0) {
++            g_autoptr(GArray) undo = NULL;
++            guint k;
++
++            reims_vgpu_uffd_wp_runs(d->uffd, (uint64_t *)to_arm->data,
++                                    to_arm->len, d->host_page_size, true);
++            qemu_mutex_lock(&d->lock);
++            for (k = 0; k < to_arm->len; k++) {
++                uint64_t sub = g_array_index(to_arm, uint64_t, k);
++                ReimsVgpuTrackedPage *tp = g_hash_table_lookup(
++                    d->tracked_hvas, (gpointer)(uintptr_t)sub);
++
++                if (tp) {
++                    if (!tp->armed) {
++                        tp->armed = true;
++                        d->armed_runs_dirty = true;
++                    }
++                } else {
++                    if (!undo) {
++                        undo = g_array_new(FALSE, FALSE, sizeof(uint64_t));
++                    }
++                    g_array_append_val(undo, sub);
++                }
++            }
++            qemu_mutex_unlock(&d->lock);
++            if (undo && undo->len > 0) {
++                reims_vgpu_uffd_wp_runs(d->uffd, (uint64_t *)undo->data,
++                                        undo->len, d->host_page_size, false);
++            }
++        }
++        qemu_mutex_unlock(&d->uffd_lock);
++        return token;
++    }
++#endif
++
+     qemu_mutex_lock(&d->lock);
+-    /*
+-     * One harvest, and a second only if that harvest has to turn logging on.
+-     *
+-     * This used to be an unconditional two, because "the first harvest after
+-     * this call is the one that may still be turning logging on for these
+-     * pages, so writes older than it were never recorded". That reason is
+-     * right, and it is a reason about the *first* set to name a region — not
+-     * about every set. Guest RAM is one MemoryRegion, so once any surface has
+-     * been tracked, logging is already on for every later one, no harvest ever
+-     * enables anything, and the second harvest was waiting for something that
+-     * had already happened.
+-     *
+-     * It is not free to wait. While the set is unarmed its generation reads
+-     * back 0, `HostOps::guest_write_gen` maps that to "cannot tell", the
+-     * mapper-ref-texture LOAD elision refuses with `t11_gw_ref_no_stamp`, and
+-     * every draw onto that surface pays a whole-frame seed read out of guest
+-     * pages plus a
+-     * whole-frame staging upload. The window is counted in harvests and
+-     * harvests are driven by guest doorbells, so on a quiet desktop it lasts as
+-     * long as the guest stays quiet — which is exactly when a draw arriving
+-     * into it is a visible hitch (measured at 12-65 ms per draw, against
+-     * 0.2 ms driven).
+-     *
+-     * The second harvest is still taken when it is owed: `reims_vgpu_dirty_harvest`
+-     * pushes every set still waiting when it had to enable logging, so a set
+-     * created before the region was logged arms exactly as late as it used to.
+-     */
+     s->arm_at = d->harvests + 1;
+     d->next_token++;
+     token = d->next_token;
+@@ -245,6 +659,15 @@ void reims_vgpu_dirty_untrack(ReimsVgpuDirty *d, uint64_t token)
+         return;
+     }
+     qemu_mutex_lock(&d->lock);
++#if REIMS_VGPU_HAVE_UFFD_WP_ASYNC
++    if (d->use_uffd_wp) {
++        ReimsVgpuDirtySet *s = g_hash_table_lookup(d->sets, &token);
++
++        if (s) {
++            reims_vgpu_release_set_hvas_locked(d, s);
++        }
++    }
++#endif
+     g_hash_table_remove(d->sets, &token);
+     qemu_mutex_unlock(&d->lock);
+ }
+@@ -280,12 +703,6 @@ int64_t reims_vgpu_dirty_written_since(ReimsVgpuDirty *d, uint64_t token,
+     }
+     qemu_mutex_lock(&d->lock);
+     s = g_hash_table_lookup(d->sets, &token);
+-    /*
+-     * `since_gen == 0` is a caller that never recorded a readable observation,
+-     * and `s->gen == 0` is a set still inside its startup window. Neither can
+-     * be compared against a page stamp, and both mean the same thing to the
+-     * caller as an unknown token does.
+-     */
+     if (!s || s->gen == 0 || since_gen == 0) {
+         qemu_mutex_unlock(&d->lock);
+         return -1;
+@@ -295,17 +712,11 @@ int64_t reims_vgpu_dirty_written_since(ReimsVgpuDirty *d, uint64_t token,
+             continue;
+         }
+         if ((size_t)found == max) {
+-            /* Truncation would read as "these pages and no others". */
+             qemu_mutex_unlock(&d->lock);
+             return -1;
+         }
+         out[found++] = s->pages[p];
+     }
+-    /*
+-     * Counted like reims_vgpu_dirty_gen(): a caller asking this question is a
+-     * consumer of the report, so the next harvest has something to tell it and
+-     * must not be skipped.
+-     */
+     d->reads_since_harvest++;
+     qemu_mutex_unlock(&d->lock);
+     return found;
+@@ -323,6 +734,7 @@ static bool reims_vgpu_dirty_ram_range(Int128 start, Int128 len,
+     ReimsVgpuDirtyRamScan *scan = opaque;
+     ReimsVgpuDirty *d = scan->d;
+     ReimsVgpuDirtySlice *sl;
++    void *ram_ptr;
+ 
+     if (!mr->ram || !int128_nz(len)) {
+         return false;
+@@ -334,59 +746,16 @@ static bool reims_vgpu_dirty_ram_range(Int128 start, Int128 len,
+     sl = &d->slices[scan->n++];
+     sl->logged = false;
+     sl->needs_log = false;
+-    /*
+-     * Dropping const: the FlatView hands out a const view of a region this
+-     * harvest goes on to read a dirty bitmap for, turn logging on for, and
+-     * clear bits in, all of which are non-const operations on a region the
+-     * caller holds the BQL over.
+-     */
+     sl->mr = (MemoryRegion *)mr;
+     sl->gpa = int128_get64(start);
+     sl->len = int128_get64(len);
+     sl->offset = offset_in_region;
+     sl->ram_addr = memory_region_get_ram_addr(sl->mr) + offset_in_region;
++    ram_ptr = memory_region_get_ram_ptr(sl->mr);
++    sl->hva = ram_ptr ? (uint64_t)(uintptr_t)ram_ptr + (uint64_t)offset_in_region : 0;
+     return false;
+ }
+ 
+-/*
+- * The guest-RAM ranges of the system address space. Returns how many were
+- * recorded.
+- *
+- * This asks the FlatView rather than reconstructing it, and the difference is
+- * not a simplification. It used to cut a monotone hull of every GPA ever
+- * tracked into slices by walking it with address_space_translate(), and that
+- * walk could not be made correct: address_space_translate_internal() clamps
+- * `plen` to the section *only when the section is RAM* (system/physmem.c). The
+- * first non-RAM byte in the hull therefore returned the whole remaining length,
+- * and the walk recorded one "not RAM" slice covering every guest page above it.
+- *
+- * On x86 q35 low RAM ends below the PCI hole and high RAM begins at 4 GiB, so
+- * one tracked page landing in low RAM while others sat above the hole put every
+- * page in high RAM into that slice. The harvest reads a page it cannot resolve
+- * as written — the conservative answer, and the right one for a page that is
+- * genuinely gone — so every tracked surface then reported itself permanently
+- * overwritten by the guest. The hull never shrank and the clear pass skipped
+- * unresolved pages, so nothing could undo it for the life of the VM.
+- *
+- * Downstream that is a guest-visible latch, not a slow path: every host-side
+- * copy of a surface is declared stale, the mapper-ref-texture sampled rung
+- * refuses its resident and merges guest pages that never held the composite,
+- * and deferred
+- * render windows report `deferred_flush_clobber`. It reads as backdrops going
+- * transparent and popover geometry breaking, until the guest is rebooted.
+- *
+- * A range is kept whenever it is `ram`, including device BARs and flash. A
+- * tracked page that lands in one is a page this device must answer for rather
+- * than skip, and nothing turns logging on for a region until a tracked page
+- * resolves into it.
+- *
+- * Every such range is recorded; the table grows to fit rather than stopping at
+- * a bound. A bound here is not a budget that costs latency when it binds — a
+- * dropped range makes every page in it read as written for the life of the VM,
+- * which is the same latch by a smaller door, and one no counter would name.
+- * Growth is amortized and the steady state reallocates nothing, because the
+- * table is owned across harvests and the flat view's shape does not churn.
+- */
+ static int reims_vgpu_dirty_ram_slices(ReimsVgpuDirty *d)
+ {
+     ReimsVgpuDirtyRamScan scan = { d, 0 };
+@@ -397,8 +766,6 @@ static int reims_vgpu_dirty_ram_slices(ReimsVgpuDirty *d)
+     return scan.n;
+ }
+ 
+-/* Which slice holds `gpa`, or -1. Slices are few and ordered, so a linear
+- * scan beats any structure these counts would justify. */
+ static int reims_vgpu_dirty_slice_of(const ReimsVgpuDirtySlice *slices, int n,
+                                      uint64_t gpa)
+ {
+@@ -412,13 +779,6 @@ static int reims_vgpu_dirty_slice_of(const ReimsVgpuDirtySlice *slices, int n,
+     return -1;
+ }
+ 
+-/*
+- * Was any target page of the guest page at `gpa` written?
+- *
+- * A pure read of the bitmap, deliberately: the answer must be the same for
+- * every set holding the page, so nothing is consumed here. Clearing happens
+- * once, after every set has been evaluated.
+- */
+ static bool reims_vgpu_dirty_page_written(const ReimsVgpuDirtySlice *sl,
+                                           uint64_t gpa, uint64_t page_size)
+ {
+@@ -434,6 +794,398 @@ static bool reims_vgpu_dirty_page_written(const ReimsVgpuDirtySlice *sl,
+     return false;
+ }
+ 
++#if REIMS_VGPU_HAVE_UFFD_WP_ASYNC
++static void reims_vgpu_dirty_harvest_uffd(ReimsVgpuDirty *d)
++{
++    ReimsVgpuDirtySlice *slices;
++    g_autoptr(GArray) unprotect = NULL;
++    g_autoptr(GArray) runs_copy = NULL;
++    g_autoptr(GHashTable) written_hvas = NULL;
++    g_autoptr(GArray) hit = NULL;
++    g_autoptr(GArray) to_arm = NULL;
++    GHashTableIter it;
++    gpointer key, val;
++    int n, i;
++    guint r_idx;
++    uint64_t t0_ns = 0;
++    uint64_t host_ps = d->host_page_size;
++
++    qemu_mutex_lock(&d->uffd_lock);
++    qemu_mutex_lock(&d->lock);
++    bool no_sets = (g_hash_table_size(d->sets) == 0);
++    bool has_unprotect = (d->pending_unprotect->len > 0);
++    if (no_sets && !has_unprotect) {
++        qemu_mutex_unlock(&d->lock);
++        qemu_mutex_unlock(&d->uffd_lock);
++        return;
++    }
++    if (!no_sets && d->reads_since_harvest == 0 && !has_unprotect) {
++        qemu_mutex_unlock(&d->lock);
++        qemu_mutex_unlock(&d->uffd_lock);
++        return;
++    }
++
++    if (has_unprotect) {
++        guint u;
++
++        unprotect = g_array_sized_new(FALSE, FALSE, sizeof(uint64_t),
++                                      d->pending_unprotect->len);
++        for (u = 0; u < d->pending_unprotect->len; u++) {
++            uint64_t sub = g_array_index(d->pending_unprotect, uint64_t, u);
++
++            if (!g_hash_table_contains(d->tracked_hvas,
++                                       (gpointer)(uintptr_t)sub)) {
++                g_array_append_val(unprotect, sub);
++            }
++        }
++        g_array_set_size(d->pending_unprotect, 0);
++    }
++
++    if (no_sets || d->reads_since_harvest == 0) {
++        qemu_mutex_unlock(&d->lock);
++        if (unprotect && unprotect->len > 0) {
++            reims_vgpu_uffd_wp_runs(d->uffd, (uint64_t *)unprotect->data,
++                                    unprotect->len, host_ps, false);
++        }
++        qemu_mutex_unlock(&d->uffd_lock);
++        return;
++    }
++
++    if (d->armed_runs_dirty) {
++        reims_vgpu_dirty_rebuild_armed_runs_locked(d);
++    }
++    runs_copy = g_array_sized_new(FALSE, FALSE, sizeof(ReimsVgpuHvaRun),
++                                  d->armed_runs->len);
++    if (d->armed_runs->len > 0) {
++        g_array_append_vals(runs_copy, d->armed_runs->data, d->armed_runs->len);
++    }
++    qemu_mutex_unlock(&d->lock);
++
++    if (d->stats_enabled) {
++        t0_ns = (uint64_t)qemu_clock_get_ns(QEMU_CLOCK_HOST);
++    }
++
++    /* Release UFFD-WP on pages from untracked sets before scanning. */
++    if (unprotect && unprotect->len > 0) {
++        reims_vgpu_uffd_wp_runs(d->uffd, (uint64_t *)unprotect->data,
++                                unprotect->len, host_ps, false);
++    }
++
++    /* Rebuild guest RAM slices (BQL held by caller). */
++    n = reims_vgpu_dirty_ram_slices(d);
++    slices = d->slices;
++    for (i = 0; i < n; i++) {
++        slices[i].logged = g_hash_table_contains(d->uffd_regions, slices[i].mr);
++    }
++
++    /*
++     * Query ONLY the armed tracked HVA runs using PAGEMAP_SCAN with
++     * PM_SCAN_WP_MATCHING | PM_SCAN_CHECK_WPASYNC: returns every written
++     * 4 KiB page and atomically re-arms UFFD-WP (zapping only those 4 KiB
++     * KVM SPTEs) in a single kernel walk, leaving untracked 2 MiB hugepages
++     * untouched.
++     */
++    written_hvas = g_hash_table_new(reims_vgpu_hva_hash, reims_vgpu_hva_equal);
++    for (r_idx = 0; r_idx < runs_copy->len; r_idx++) {
++        ReimsVgpuHvaRun run = g_array_index(runs_copy, ReimsVgpuHvaRun, r_idx);
++        uint64_t cur = run.start;
++        struct page_region regions[256];
++
++        while (cur < run.end) {
++            struct pm_scan_arg arg;
++            int r;
++
++            memset(&arg, 0, sizeof(arg));
++            arg.size = sizeof(arg);
++            arg.flags = PM_SCAN_WP_MATCHING | PM_SCAN_CHECK_WPASYNC;
++            arg.start = cur;
++            arg.end = run.end;
++            arg.vec = (uint64_t)(uintptr_t)regions;
++            arg.vec_len = ARRAY_SIZE(regions);
++            arg.category_mask = PAGE_IS_WRITTEN;
++            arg.return_mask = PAGE_IS_WRITTEN;
++
++            r = ioctl(d->pm_fd, PAGEMAP_SCAN, &arg);
++            if (r < 0) {
++                /* Fail closed: treat remainder of run as written. */
++                for (uint64_t a = cur; a < run.end; a += host_ps) {
++                    g_hash_table_add(written_hvas, (gpointer)(uintptr_t)a);
++                }
++                break;
++            }
++            for (int k = 0; k < r; k++) {
++                if (regions[k].categories & PAGE_IS_WRITTEN) {
++                    for (uint64_t a = regions[k].start; a < regions[k].end;
++                         a += host_ps) {
++                        g_hash_table_add(written_hvas, (gpointer)(uintptr_t)a);
++                    }
++                }
++            }
++            if (arg.walk_end <= cur || arg.walk_end >= run.end) {
++                break;
++            }
++            cur = arg.walk_end;
++        }
++    }
++
++    hit = g_array_new(FALSE, FALSE, sizeof(size_t));
++    to_arm = g_array_new(FALSE, FALSE, sizeof(uint64_t));
++    guint written_count = g_hash_table_size(written_hvas);
++
++    qemu_mutex_lock(&d->lock);
++    d->harvests++;
++    d->reads_since_harvest = 0;
++    g_hash_table_iter_init(&it, d->sets);
++    while (g_hash_table_iter_next(&it, &key, &val)) {
++        ReimsVgpuDirtySet *s = val;
++        bool any = false;
++        bool unlogged = false;
++        size_t p;
++
++        g_array_set_size(hit, 0);
++        for (p = 0; p < s->count; p++) {
++            uint64_t gpa = s->pages[p];
++            uint64_t hva = s->hvas[p];
++
++            if (hva == 0) {
++                int si = reims_vgpu_dirty_slice_of(slices, n, gpa);
++
++                if (si < 0 || slices[si].hva == 0) {
++                    any = true;
++                    g_array_append_val(hit, p);
++                    continue;
++                }
++                if (!slices[si].logged) {
++                    if (!g_hash_table_contains(d->uffd_failed, slices[si].mr)) {
++                        slices[si].needs_log = true;
++                    }
++                    unlogged = true;
++                    any = true;
++                    g_array_append_val(hit, p);
++                    continue;
++                }
++                hva = slices[si].hva + (gpa - slices[si].gpa);
++                s->hvas[p] = hva;
++                bool page_unarmed = false;
++                bool page_written = false;
++                for (uint64_t off = 0; off < s->page_size; off += host_ps) {
++                    uint64_t sub = hva + off;
++                    ReimsVgpuTrackedPage *tp = g_hash_table_lookup(
++                        d->tracked_hvas, (gpointer)(uintptr_t)sub);
++
++                    if (tp) {
++                        tp->refcount++;
++                        if (!tp->armed) {
++                            page_unarmed = true;
++                            g_array_append_val(to_arm, sub);
++                        } else if (written_count > 0 &&
++                                   g_hash_table_contains(
++                                       written_hvas,
++                                       (gpointer)(uintptr_t)sub)) {
++                            page_written = true;
++                        }
++                    } else {
++                        tp = g_new0(ReimsVgpuTrackedPage, 1);
++                        tp->hva = sub;
++                        tp->refcount = 1;
++                        tp->armed = false;
++                        g_hash_table_insert(d->tracked_hvas,
++                                            (gpointer)(uintptr_t)sub, tp);
++                        page_unarmed = true;
++                        g_array_append_val(to_arm, sub);
++                    }
++                }
++                if (page_unarmed) {
++                    unlogged = true;
++                    any = true;
++                    g_array_append_val(hit, p);
++                } else if (page_written) {
++                    any = true;
++                    g_array_append_val(hit, p);
++                }
++                continue;
++            }
++
++            /* Steady-state fast path: HVA already resolved & tracked. */
++            if (written_count > 0 || s->gen == 0) {
++                bool page_unarmed = false;
++                bool page_written = false;
++
++                for (uint64_t off = 0; off < s->page_size; off += host_ps) {
++                    uint64_t sub = hva + off;
++
++                    if (s->gen == 0) {
++                        ReimsVgpuTrackedPage *tp = g_hash_table_lookup(
++                            d->tracked_hvas, (gpointer)(uintptr_t)sub);
++
++                        if (!tp || !tp->armed) {
++                            page_unarmed = true;
++                            if (tp) {
++                                g_array_append_val(to_arm, sub);
++                            }
++                            continue;
++                        }
++                    }
++                    if (written_count > 0 &&
++                        g_hash_table_contains(written_hvas,
++                                              (gpointer)(uintptr_t)sub)) {
++                        page_written = true;
++                    }
++                }
++                if (page_unarmed) {
++                    unlogged = true;
++                    any = true;
++                    g_array_append_val(hit, p);
++                } else if (page_written) {
++                    any = true;
++                    g_array_append_val(hit, p);
++                }
++            }
++        }
++
++        if (s->gen == 0 && unlogged) {
++            s->arm_at = d->harvests + 1;
++        }
++        if (d->harvests < s->arm_at) {
++            s->gen = 0;
++        } else if (s->gen == 0) {
++            s->gen = 1;
++        } else if (any) {
++            s->gen++;
++        }
++        if (s->gen != 0) {
++            guint h;
++
++            for (h = 0; h < hit->len; h++) {
++                s->page_gen[g_array_index(hit, size_t, h)] = s->gen;
++            }
++        }
++    }
++    qemu_mutex_unlock(&d->lock);
++
++    /* Register any new guest-RAM MemoryRegions with UFFD (no pages WP'd yet). */
++    bool regs_changed = false;
++    for (i = 0; i < n; i++) {
++        MemoryRegion *mr = slices[i].mr;
++        void *base;
++        uint64_t size;
++
++        if (!slices[i].needs_log ||
++            g_hash_table_contains(d->uffd_regions, mr) ||
++            g_hash_table_contains(d->uffd_failed, mr)) {
++            continue;
++        }
++        base = memory_region_get_ram_ptr(mr);
++        size = memory_region_size(mr);
++        if (!base || size == 0 || mr->readonly ||
++            memory_region_is_romd(mr) || memory_region_is_ram_device(mr) ||
++            ((uintptr_t)base & (host_ps - 1)) != 0 ||
++            (size & (host_ps - 1)) != 0) {
++            g_hash_table_add(d->uffd_failed, mr);
++            continue;
++        }
++        struct uffdio_register ureg = {
++            .range = { .start = (uint64_t)(uintptr_t)base, .len = size },
++            .mode = UFFDIO_REGISTER_MODE_WP,
++        };
++        if (ioctl(d->uffd, UFFDIO_REGISTER, &ureg) < 0) {
++            warn_report("reims-vgpu-dirty: UFFDIO_REGISTER(0x%" PRIx64 "+0x%"
++                        PRIx64 ") failed: %s",
++                        (uint64_t)(uintptr_t)base, size, strerror(errno));
++            g_hash_table_add(d->uffd_failed, mr);
++            continue;
++        }
++        ReimsVgpuUffdRegion *ur = g_new0(ReimsVgpuUffdRegion, 1);
++        ur->mr = mr;
++        ur->base = (uint64_t)(uintptr_t)base;
++        ur->size = size;
++        memory_region_ref(mr);
++        g_hash_table_insert(d->uffd_regions, mr, ur);
++        regs_changed = true;
++    }
++
++    if (regs_changed) {
++        qemu_mutex_lock(&d->lock);
++        g_array_set_size(d->reg_slices, 0);
++        for (i = 0; i < n; i++) {
++            if (slices[i].hva != 0 &&
++                g_hash_table_contains(d->uffd_regions, slices[i].mr)) {
++                ReimsVgpuRegSlice rs = {
++                    .gpa = slices[i].gpa,
++                    .len = slices[i].len,
++                    .hva = slices[i].hva,
++                };
++                g_array_append_val(d->reg_slices, rs);
++            }
++        }
++        qemu_mutex_unlock(&d->lock);
++    }
++
++    /* Arm any newly resolved pages. */
++    if (to_arm->len > 0) {
++        g_autoptr(GArray) undo = NULL;
++        guint k;
++
++        reims_vgpu_uffd_wp_runs(d->uffd, (uint64_t *)to_arm->data,
++                                to_arm->len, host_ps, true);
++        qemu_mutex_lock(&d->lock);
++        for (k = 0; k < to_arm->len; k++) {
++            uint64_t sub = g_array_index(to_arm, uint64_t, k);
++            ReimsVgpuTrackedPage *tp = g_hash_table_lookup(
++                d->tracked_hvas, (gpointer)(uintptr_t)sub);
++
++            if (tp) {
++                if (!tp->armed) {
++                    tp->armed = true;
++                    d->armed_runs_dirty = true;
++                }
++            } else {
++                if (!undo) {
++                    undo = g_array_new(FALSE, FALSE, sizeof(uint64_t));
++                }
++                g_array_append_val(undo, sub);
++            }
++        }
++        qemu_mutex_unlock(&d->lock);
++        if (undo && undo->len > 0) {
++            reims_vgpu_uffd_wp_runs(d->uffd, (uint64_t *)undo->data,
++                                    undo->len, host_ps, false);
++        }
++    }
++
++    if (d->stats_enabled) {
++        uint64_t now_ns = (uint64_t)qemu_clock_get_ns(QEMU_CLOCK_HOST);
++
++        d->stats_harvests++;
++        d->stats_written_pages += written_count;
++        d->stats_harvest_ns += (now_ns - t0_ns);
++        if (d->stats_last_ns == 0) {
++            d->stats_last_ns = now_ns;
++        } else if (now_ns - d->stats_last_ns >= 10000000000ULL) {
++            qemu_mutex_lock(&d->lock);
++            guint n_sets = g_hash_table_size(d->sets);
++            guint n_pages = g_hash_table_size(d->tracked_hvas);
++            guint n_runs = d->armed_runs->len;
++            qemu_mutex_unlock(&d->lock);
++            info_report("reims-vgpu-dirty[uffd]: harvests=%" PRIu64
++                        " avg_us=%.1f written_pages=%" PRIu64
++                        " sets=%u tracked_pages=%u runs=%u",
++                        d->stats_harvests,
++                        d->stats_harvests ?
++                            (double)d->stats_harvest_ns / 1000.0 /
++                            (double)d->stats_harvests : 0.0,
++                        d->stats_written_pages, n_sets, n_pages, n_runs);
++            d->stats_last_ns = now_ns;
++            d->stats_harvests = 0;
++            d->stats_written_pages = 0;
++            d->stats_harvest_ns = 0;
++        }
++    }
++
++    qemu_mutex_unlock(&d->uffd_lock);
++}
++#endif /* REIMS_VGPU_HAVE_UFFD_WP_ASYNC */
++
+ void reims_vgpu_dirty_harvest(ReimsVgpuDirty *d)
+ {
+     ReimsVgpuDirtySlice *slices;
+@@ -448,6 +1200,13 @@ void reims_vgpu_dirty_harvest(ReimsVgpuDirty *d)
+         return;
+     }
+ 
++#if REIMS_VGPU_HAVE_UFFD_WP_ASYNC
++    if (d->use_uffd_wp) {
++        reims_vgpu_dirty_harvest_uffd(d);
++        return;
++    }
++#endif
++
+     qemu_mutex_lock(&d->lock);
+     if (g_hash_table_size(d->sets) == 0 || d->reads_since_harvest == 0) {
+         qemu_mutex_unlock(&d->lock);
+@@ -457,18 +1216,6 @@ void reims_vgpu_dirty_harvest(ReimsVgpuDirty *d)
+ 
+     n = reims_vgpu_dirty_ram_slices(d);
+     slices = d->slices;
+-    /*
+-     * Whether this device was already recording writes to each range when the
+-     * sync below ran. Answered once per range rather than per page: the page
+-     * loop runs over every page of every tracked set, and a hash lookup there
+-     * is the harvest's inner loop.
+-     *
+-     * A range that is not logged yet is one whose bits mean nothing, so its
+-     * pages read as written below and it is queued for logging afterwards.
+-     * Enabling is deferred past the clear pass because memory_region_set_log()
+-     * is a MemoryRegion transaction that rebuilds the flat view, which would
+-     * leave this slice table describing a view that no longer exists.
+-     */
+     for (i = 0; i < n; i++) {
+         slices[i].logged = g_hash_table_contains(d->logged, slices[i].mr);
+     }
+@@ -477,12 +1224,6 @@ void reims_vgpu_dirty_harvest(ReimsVgpuDirty *d)
+     memory_global_dirty_log_sync(false);
+ 
+     written = g_array_new(FALSE, FALSE, sizeof(ReimsVgpuDirtyWritten));
+-    /*
+-     * Indices of the current set's written pages. Held across the generation
+-     * update because the value to stamp them with is the generation this
+-     * harvest produces, which is not known until every page has been read.
+-     * Reused between sets so the harvest allocates once, not once per mapping.
+-     */
+     hit = g_array_new(FALSE, FALSE, sizeof(size_t));
+     qemu_mutex_lock(&d->lock);
+     d->harvests++;
+@@ -499,13 +1240,6 @@ void reims_vgpu_dirty_harvest(ReimsVgpuDirty *d)
+             uint64_t gpa = s->pages[p];
+             int si = reims_vgpu_dirty_slice_of(slices, n, gpa);
+ 
+-            /*
+-             * Not guest RAM this device can read a bitmap for, or RAM whose
+-             * writes this device was not yet recording when the sync ran.
+-             * Both mean the host cannot say the page is unwritten, and that
+-             * reads as written — per page as well as for the set, so a
+-             * per-page reader is no less conservative than the generation is.
+-             */
+             if (si < 0) {
+                 any = true;
+                 g_array_append_val(hit, p);
+@@ -523,42 +1257,19 @@ void reims_vgpu_dirty_harvest(ReimsVgpuDirty *d)
+ 
+                 any = true;
+                 g_array_append_val(hit, p);
+-                /* Recorded for the clear pass, which must not run until every
+-                 * set has read the bit — otherwise the first set harvested
+-                 * would consume the report of every set sharing the page. */
+                 g_array_append_val(written, rec);
+             }
+         }
+-        /*
+-         * Some page of this set sits in a region whose writes this device was
+-         * not yet recording when the sync above ran, so writes older than it
+-         * were never recorded and their absence is not evidence. Wait for a
+-         * harvest that covered every page.
+-         *
+-         * This is what lets `reims_vgpu_dirty_track` arm at +1 instead of +2.
+-         * The +2 was paying for this case on every set; this pays for it on the
+-         * sets it applies to, which after the first surface of a boot is none.
+-         * The test is `s->gen == 0` — never armed — because an already armed set
+-         * must not be sent back through its startup window: its pages read as
+-         * written above, which is the conservative answer and needs no help.
+-         */
+         if (s->gen == 0 && unlogged) {
+             s->arm_at = d->harvests + 1;
+         }
+         if (d->harvests < s->arm_at) {
+-            /* Startup window: an absence of reports says nothing about the
+-             * guest yet, so the generation stays unreadable. */
+             s->gen = 0;
+         } else if (s->gen == 0) {
+             s->gen = 1;
+         } else if (any) {
+             s->gen++;
+         }
+-        /*
+-         * Stamp after the generation, and only once it is readable. A page
+-         * stamped during the startup window would carry a generation no reader
+-         * can have recorded, and would then read as written forever.
+-         */
+         if (s->gen != 0) {
+             guint h;
+ 
+@@ -569,17 +1280,6 @@ void reims_vgpu_dirty_harvest(ReimsVgpuDirty *d)
+     }
+     qemu_mutex_unlock(&d->lock);
+ 
+-    /*
+-     * Clear only the pages that came back written. Clearing re-protects, so
+-     * clearing the whole tracked window would make every page the guest has
+-     * mapped refault after every harvest; clearing what was written costs
+-     * exactly one refault per page the guest writes again, which is the work
+-     * the report is worth.
+-     *
+-     * Exactly-adjacent pages merge into one call because each call is a
+-     * hypervisor round trip. Nothing is widened: a merged range covers only
+-     * pages that were themselves written.
+-     */
+     g_array_sort(written, reims_vgpu_dirty_cmp_written);
+     w = 0;
+     while (w < written->len) {
+@@ -592,8 +1292,6 @@ void reims_vgpu_dirty_harvest(ReimsVgpuDirty *d)
+                 g_array_index(written, ReimsVgpuDirtyWritten, w + 1);
+ 
+             if (next.gpa + next.page_size <= end) {
+-                /* Same page recorded by a second set, or a smaller page
+-                 * already inside the run. */
+                 w++;
+                 continue;
+             }
+@@ -612,27 +1310,10 @@ void reims_vgpu_dirty_harvest(ReimsVgpuDirty *d)
+         w++;
+     }
+ 
+-    /*
+-     * Start recording writes to every region a tracked page resolved into and
+-     * that was not being recorded for the sync above. Last, because this is a
+-     * MemoryRegion transaction: it rebuilds the flat view, and the slice table
+-     * every pass above it describes the old one.
+-     *
+-     * Nothing is missed by the delay. Every page in such a region already read
+-     * as written — which is what a region with no recorded history has to say —
+-     * and no set whose pages were among them armed on this harvest.
+-     */
+     for (i = 0; i < n; i++) {
+         if (!slices[i].needs_log) {
+             continue;
+         }
+-        /*
+-         * One MemoryRegion can supply several ranges — on x86 q35 guest RAM is
+-         * one region aliased below and above the PCI hole — so the insert is
+-         * what decides, not the flag. g_hash_table_add() reports whether the
+-         * key was new, which keeps the reference this table owns at one per
+-         * region however many of its ranges asked.
+-         */
+         if (g_hash_table_add(d->logged, slices[i].mr)) {
+             memory_region_ref(slices[i].mr);
+             memory_region_set_log(slices[i].mr, true, DIRTY_MEMORY_VGA);
